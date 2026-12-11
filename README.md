@@ -9,3 +9,8 @@ Windows executable and Linux binary can be found here: https://g1zmo.itch.io/asc
 Have fun!
 
 ![In-game view](asciiBase.png)
+
+Build Instructions (in Linux, using RustUp/Cargo-1.87):
+- type "cargo fast" for a quick linux build (for testing,etc.)
+- type "cargo linux-max" for the maximum optimized Linux build (including architecture optimizations)
+- type "cargo win-release" for the fully optimized Windows build (a compatible 64bit-build, without architecture-optimizations)
