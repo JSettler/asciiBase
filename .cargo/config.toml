@@ -1,0 +1,20 @@
+# Local Linux Mint 64-bit builds: use all CPU-specific instructions available on this machine
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=native"]
+
+# Portable Win64 builds: strictly generic x86-64 baseline (runs on any 64-bit Windows PC)
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-cpu=x86-64"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64"]
+
+# Handy command shortcuts you can run inside the asciiBase/ terminal:
+#   cargo fast         -> ultra-fast dev build & run on Linux Mint
+#   cargo linux-max    -> super-optimized native Linux binary
+#   cargo win-release  -> portable, fully optimized Win64 .exe (requires mingw-w64 + win target)
+[alias]
+fast = "run"
+linux-max = "build --profile linux-max"
+win-release = "build --profile win-release --target x86_64-pc-windows-gnu"
+
