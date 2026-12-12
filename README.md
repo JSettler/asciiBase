@@ -9,6 +9,7 @@ Windows executable and Linux binary can be found here: https://g1zmo.itch.io/asc
 Have fun!
 
 ![In-game view](asciiBase.png)
+![a tough scenario](a_tough_scenario.png)
 
 Build Instructions (in Linux, using RustUp/Cargo-1.87):
 - type "cargo fast" for a quick linux build (for testing,etc.)
