@@ -5,8 +5,8 @@ use fontdue::{Font, FontSettings};
 
 use crate::sim;
 use crate::types::{
-    pal, AgentKind, Building, BuildingKind, Camera, Color, EclipsePhase, Pos, Rect, Selection,
-    StormKind, StormPhase, Tool, VisualEffect, World, LINK_RADIUS,
+    pal, AgentKind, Building, BuildingKind, BuildingTier, Camera, Color, EclipsePhase, Pos, Rect,
+    Selection, ShuttleKind, StormKind, StormPhase, Tool, VisualEffect, World, LINK_RADIUS,
 };
 
 struct RasterGlyph {
@@ -325,7 +325,6 @@ impl Renderer {
         let max_x = wx1.ceil() as i32 + 1;
         let max_y = wy1.ceil() as i32 + 1;
 
-        // Ambient daylight dimming (night / eclipse / dust storm)
         let light_mul = 0.42 + 0.58 * world.env.ambient_light();
 
         // 1) Base terrain pass
@@ -352,32 +351,34 @@ impl Renderer {
             }
         }
 
-        // 2) Power / Water / O2 network link lines
-        for &(a_id, b_id) in &world.links {
-            let (Some(a), Some(b)) = (world.building(a_id), world.building(b_id)) else {
-                continue;
-            };
-            let (ax, ay) = a.center_f32();
-            let (bx, by) = b.center_f32();
-            let (sx0, sy0) = camera.world_to_screen(ax, ay, vw, vh);
-            let (sx1, sy1) = camera.world_to_screen(bx, by, vw, vh);
-            let col = if a.built && b.built {
-                if a.powered && b.powered {
-                    Color::rgb(68, 178, 224)
+        // 2) Automatic utility link lines (Standard mode only; Classic mode uses physical PowerCable tiles)
+        if !world.config.is_classic() {
+            for &(a_id, b_id) in &world.links {
+                let (Some(a), Some(b)) = (world.building(a_id), world.building(b_id)) else {
+                    continue;
+                };
+                let (ax, ay) = a.center_f32();
+                let (bx, by) = b.center_f32();
+                let (sx0, sy0) = camera.world_to_screen(ax, ay, vw, vh);
+                let (sx1, sy1) = camera.world_to_screen(bx, by, vw, vh);
+                let col = if a.built && b.built {
+                    if a.powered && b.powered {
+                        Color::rgb(68, 178, 224)
+                    } else {
+                        Color::rgb(168, 92, 72)
+                    }
                 } else {
-                    Color::rgb(168, 92, 72)
-                }
-            } else {
-                pal::BLUEPRINT
-            };
-            self.draw_line(
-                sx0.round() as i32,
-                sy0.round() as i32,
-                sx1.round() as i32,
-                sy1.round() as i32,
-                col,
-                95,
-            );
+                    pal::BLUEPRINT
+                };
+                self.draw_line(
+                    sx0.round() as i32,
+                    sy0.round() as i32,
+                    sx1.round() as i32,
+                    sy1.round() as i32,
+                    col,
+                    95,
+                );
+            }
         }
 
         // 3) Buildings pass
@@ -393,7 +394,8 @@ impl Renderer {
             self.render_building(world, b, camera, vw, vh, tile_i, glyph_sz, small_sz);
         }
 
-        // 4) Docked Visitor Shuttles on Landing Pads
+        // 4) Docked Visitor / Trader / Distress Shuttles on Landing Pads
+        // Note: Disguised raider shuttles always look like normal Tourist ships!
         for s in &world.shuttles {
             let Some(pad) = world.building(s.pad_id) else {
                 continue;
@@ -402,17 +404,19 @@ impl Renderer {
             let (sx_f, sy_f) = camera.world_to_screen(cx, cy, vw, vh);
             let sx = sx_f.round() as i32;
             let sy = sy_f.round() as i32;
-            let sw = (tile_i * 2).max(16);
-            let sh = (tile_i * 2).max(16);
+            let scale = if s.large { 3 } else { 2 };
+            let sw = (tile_i * scale).max(18);
+            let sh = (tile_i * scale).max(18);
             let rect = Rect::new(sx - sw / 2, sy - sh / 2, sw, sh);
-            let col = if s.revealed_hostile {
-                pal::DANGER
-            } else {
-                Color::rgb(214, 232, 248)
+            let (col, glyph) = match s.kind {
+                ShuttleKind::Trader => (Color::rgb(248, 212, 82), '¢'),
+                ShuttleKind::DistressAid => (pal::GOOD, '+'),
+                ShuttleKind::Tourist => (Color::rgb(162, 232, 216), '▲'),
+                ShuttleKind::Colonist => (Color::rgb(214, 232, 248), '▲'),
             };
-            self.fill_rect_alpha(rect, Color::rgb(32, 42, 56), 0.92);
+            self.fill_rect_alpha(rect, Color::rgb(28, 36, 48), 0.92);
             self.stroke_rect(rect, col);
-            self.draw_glyph_centered(sx, sy, '▲', glyph_sz, col);
+            self.draw_glyph_centered(sx, sy, glyph, glyph_sz, col);
         }
 
         // 5) Interior Components pass
@@ -464,7 +468,7 @@ impl Renderer {
             }
         }
 
-        // 6) Ground Items pass
+        // 6) Ground Items pass (shows subtle durability warning for decaying crates)
         for item in &world.items {
             if item.carried_by.is_some() {
                 continue;
@@ -481,10 +485,21 @@ impl Renderer {
             } else {
                 (sx + tile_i / 2, sy + tile_i / 2, glyph_sz)
             };
-            self.draw_glyph_centered(cx, cy, item.kind.glyph(), sz, item.kind.color());
+            let dur_frac = (item.durability / item.max_durability.max(1.0)).clamp(0.0, 1.0);
+            let col = if dur_frac < 0.25 {
+                item.kind.color().blend(pal::DANGER, 0.45)
+            } else {
+                item.kind.color()
+            };
+            self.draw_glyph_centered(cx, cy, item.kind.glyph(), sz, col);
+            if !item.is_primary && dur_frac < 0.65 && !has_comp {
+                let bw = ((tile_i - 4).max(2) as f32 * dur_frac).round() as i32;
+                let bar_col = if dur_frac < 0.25 { pal::DANGER } else { pal::WARN };
+                self.fill_rect(Rect::new(sx + 2, sy + tile_i - 2, bw.max(1), 2), bar_col);
+            }
         }
 
-        // 7) Colonists, Bots & Intruders pass
+        // 7) Colonists, Bots, Tourists, Distress Guests & Intruders pass
         for agent in &world.agents {
             if agent.pos.x < min_x - 1
                 || agent.pos.x > max_x + 1
@@ -503,7 +518,11 @@ impl Renderer {
                 (tile_i - pad * 2).max(4),
                 (tile_i - pad * 2).max(4),
             );
+
+            // Disguised intruders appear 100% identical to harmless Tourists until they attack!
             let is_revealed_hostile = agent.hostile && !agent.disguised;
+            let looks_like_tourist = agent.is_tourist || (agent.hostile && agent.disguised);
+
             let bg_col = if is_revealed_hostile {
                 Color::rgb(64, 14, 14)
             } else {
@@ -513,6 +532,10 @@ impl Renderer {
 
             let glyph_col = if is_revealed_hostile {
                 pal::DANGER
+            } else if looks_like_tourist {
+                Color::rgb(162, 232, 216)
+            } else if agent.is_distress_guest {
+                Color::rgb(246, 222, 132)
             } else {
                 agent.kind.color()
             };
@@ -528,17 +551,23 @@ impl Renderer {
                 self.stroke_rect(box_rect, Color::rgb(220, 232, 245));
             } else if matches!(agent.kind, AgentKind::Bot(_)) {
                 self.stroke_rect(box_rect, agent.kind.color().dim(0.65));
+            } else if looks_like_tourist || agent.is_distress_guest {
+                self.stroke_rect(box_rect, glyph_col.dim(0.65));
             }
             self.draw_glyph_centered(sx + tile_i / 2, sy + tile_i / 2, glyph, glyph_sz, glyph_col);
 
-            // Armed badge (bottom-left)
+            // Armed badge (bottom-left; never shown on disguised intruders)
             if agent.armed && !agent.disguised {
                 self.draw_glyph_centered(
                     sx + pad + 3,
                     sy + tile_i - pad - 3,
                     '⌐',
                     small_sz.max(8),
-                    if is_revealed_hostile { pal::DANGER } else { pal::WARN },
+                    if is_revealed_hostile {
+                        pal::DANGER
+                    } else {
+                        pal::WARN
+                    },
                 );
             }
 
@@ -555,14 +584,27 @@ impl Renderer {
                 }
             }
 
+            // Plague infection badge (top-left pulsing green)
+            if agent.infected && !agent.disguised {
+                let pulse = ((world.sim_time * 5.0) as i32) % 2 == 0;
+                let col = if pulse {
+                    Color::rgb(138, 255, 86)
+                } else {
+                    Color::rgb(62, 168, 52)
+                };
+                self.fill_rect(Rect::new(sx + 1, sy - 2, 5, 5), col);
+            }
+
             // Distress indicator
-            let distressed = if agent.kind.is_human() {
+            let distressed = if agent.kind.is_human() && !agent.hostile {
                 agent.oxygen < 45.0
                     || agent.health < 55.0
                     || agent.nutrition < 20.0
                     || agent.hydration < 20.0
-            } else {
+            } else if agent.kind.is_bot() {
                 agent.integrity < 30.0
+            } else {
+                false
             };
             if distressed {
                 let blink = ((world.sim_time * 4.0) as i32) % 2 == 0;
@@ -591,7 +633,7 @@ impl Renderer {
             self.draw_glyph_centered(cx, cy, '☄', glyph_sz, col);
         }
 
-        // 9) Active Visual Effects (Lasers, Lightning Bolts, Impacts, Gunshots)
+        // 9) Active Visual Effects
         for fx in &world.effects {
             match *fx {
                 VisualEffect::LaserBeam { from, to, .. } => {
@@ -626,7 +668,6 @@ impl Renderer {
                     } else {
                         Color::rgb(255, 242, 132)
                     };
-                    // Jagged bolt from top of viewport down to target
                     let mid_x = ix + (((world.sim_time * 100.0) as i32 % 19) - 9);
                     let mid_y = iy / 2;
                     self.draw_line(ix - 8, 0, mid_x, mid_y, col, 240);
@@ -679,7 +720,6 @@ impl Renderer {
                 StormKind::Electric => (Color::rgb(52, 86, 138), 0.14 + 0.14 * intensity),
             };
             self.fill_rect_alpha(Rect::new(0, 0, vw, vh), tint, alpha);
-            // Wind-blown streaks across viewport
             let streak_col = match kind {
                 StormKind::Dust => Color::rgb(228, 172, 108),
                 StormKind::Electric => Color::rgb(154, 206, 255),
@@ -758,10 +798,10 @@ impl Renderer {
                     self.fill_rect_alpha(r, pal::DANGER, 0.35);
                     self.stroke_rect(r, pal::DANGER);
                 }
-                Tool::PlaceBuilding(kind) => {
-                    let origin = sim::centered_origin(kind, ht);
-                    let (bw, bh) = kind.size();
-                    let ok = sim::can_place_building(world, kind, origin).is_ok();
+                Tool::PlaceBuilding(kind, tier) => {
+                    let origin = sim::centered_origin(kind, tier, ht);
+                    let (bw, bh) = kind.tiered_size(tier);
+                    let ok = sim::can_place_building(world, kind, tier, origin).is_ok();
                     let col = if ok { pal::GOOD } else { pal::DANGER };
                     let (sx_f, sy_f) =
                         camera.world_to_screen(origin.x as f32, origin.y as f32, vw, vh);
@@ -781,7 +821,8 @@ impl Renderer {
                         col,
                     );
 
-                    if ok {
+                    // Preview automatic link lines in Standard mode
+                    if ok && !world.config.is_classic() {
                         let cx = origin.x as f32 + bw as f32 * 0.5;
                         let cy = origin.y as f32 + bh as f32 * 0.5;
                         let (psx, psy) = camera.world_to_screen(cx, cy, vw, vh);
@@ -862,7 +903,7 @@ impl Renderer {
                     );
                 }
             }
-            let frac = (b.build_progress / b.kind.build_work()).clamp(0.0, 1.0);
+            let frac = (b.build_progress / b.build_work()).clamp(0.0, 1.0);
             let bar_total = (bw * tile_i - 6).max(4);
             let bar_fill = (bar_total as f32 * frac).round() as i32;
             self.fill_rect(
@@ -886,6 +927,21 @@ impl Renderer {
         };
 
         match b.kind {
+            BuildingKind::PowerCable => {
+                let ch = cable_glyph(world, b.origin);
+                let col = if b.powered {
+                    Color::rgb(88, 212, 248)
+                } else {
+                    Color::rgb(162, 120, 92)
+                };
+                self.fill_rect_alpha(
+                    Rect::new(bx + 2, by + 2, (tile_i - 4).max(2), (tile_i - 4).max(2)),
+                    Color::rgb(22, 30, 42),
+                    0.55,
+                );
+                self.draw_glyph_centered(bx + tile_i / 2, by + tile_i / 2, ch, glyph_sz, col);
+                return;
+            }
             BuildingKind::ColonyShip => {
                 let r = Rect::new(bx, by, bw * tile_i, bh * tile_i);
                 self.fill_rect(r, Color::rgb(38, 44, 56));
@@ -904,11 +960,7 @@ impl Renderer {
                             (2, 2) => '╝',
                             _ => '║',
                         };
-                        let col = if dx == 1 && dy >= 1 {
-                            pal::GOOD
-                        } else {
-                            accent
-                        };
+                        let col = if dx == 1 && dy >= 1 { pal::GOOD } else { accent };
                         self.draw_glyph_centered(
                             tx + tile_i / 2,
                             ty + tile_i / 2,
@@ -948,14 +1000,14 @@ impl Renderer {
             BuildingKind::SolarPanel => {
                 let r = Rect::new(bx, by, bw * tile_i, bh * tile_i);
                 let eff = world.env.effective_solar_factor(&world.config);
-                let col = accent.dim(0.35 + 0.65 * eff.clamp(0.0, 1.2));
+                let col = accent.dim(0.35 + 0.65 * eff.clamp(0.0, 1.3));
                 self.fill_rect(r, Color::rgb(20, 30, 52));
                 self.stroke_rect(r, col);
                 for dy in 0..bh {
                     for dx in 0..bw {
                         let tx = bx + dx * tile_i;
                         let ty = by + dy * tile_i;
-                        let ch = if dx == 1 && dy == 1 { '⊞' } else { '▒' };
+                        let ch = if dx == bw / 2 && dy == bh / 2 { '⊞' } else { '▒' };
                         self.draw_glyph_centered(
                             tx + tile_i / 2,
                             ty + tile_i / 2,
@@ -993,15 +1045,7 @@ impl Renderer {
                     for dx in 0..bw {
                         let tx = bx + dx * tile_i;
                         let ty = by + dy * tile_i;
-                        let ch = match (dx, dy) {
-                            (1, 1) => '◎',
-                            (0, 0) => '╔',
-                            (2, 0) => '╗',
-                            (0, 2) => '╚',
-                            (2, 2) => '╝',
-                            (1, _) => '═',
-                            _ => '║',
-                        };
+                        let ch = box_frame_glyph(dx, dy, bw, bh, '◎', '·');
                         self.draw_glyph_centered(
                             tx + tile_i / 2,
                             ty + tile_i / 2,
@@ -1020,10 +1064,12 @@ impl Renderer {
                     for dx in 0..bw {
                         let tx = bx + dx * tile_i;
                         let ty = by + dy * tile_i;
-                        let ch = match (dx, dy) {
-                            (1, 1) => '✦',
-                            (0, 0) | (2, 0) | (0, 2) | (2, 2) => '▓',
-                            _ => '╬',
+                        let ch = if dx == bw / 2 && dy == bh / 2 {
+                            '✦'
+                        } else if (dx == 0 || dx == bw - 1) && (dy == 0 || dy == bh - 1) {
+                            '▓'
+                        } else {
+                            '╬'
                         };
                         self.draw_glyph_centered(
                             tx + tile_i / 2,
@@ -1035,9 +1081,14 @@ impl Renderer {
                     }
                 }
             }
-            BuildingKind::LandingPad => {
+            BuildingKind::LandingPad | BuildingKind::LargeLandingPad => {
                 let r = Rect::new(bx, by, bw * tile_i, bh * tile_i);
-                self.fill_rect(r, Color::rgb(34, 38, 44));
+                let bg = if b.kind == BuildingKind::LargeLandingPad {
+                    Color::rgb(36, 42, 52)
+                } else {
+                    Color::rgb(34, 38, 44)
+                };
+                self.fill_rect(r, bg);
                 self.stroke_rect(r, accent);
                 for dy in 0..bh {
                     for dx in 0..bw {
@@ -1045,7 +1096,7 @@ impl Renderer {
                         let ty = by + dy * tile_i;
                         let ch = if (dx == 0 || dx == bw - 1) && (dy == 0 || dy == bh - 1) {
                             '▪'
-                        } else if (dx == 1 || dx == 2) && (dy == 1 || dy == 2) {
+                        } else if dx == 0 || dx == bw - 1 || dy == 0 || dy == bh - 1 {
                             '·'
                         } else {
                             ' '
@@ -1061,12 +1112,17 @@ impl Renderer {
                         }
                     }
                 }
+                let pad_mark = if b.kind == BuildingKind::LargeLandingPad {
+                    '★'
+                } else {
+                    'H'
+                };
                 self.draw_glyph_centered(
                     r.x + r.w / 2,
                     r.y + r.h / 2,
-                    'H',
+                    pad_mark,
                     glyph_sz,
-                    accent.dim(0.65),
+                    accent.dim(0.7),
                 );
             }
             BuildingKind::WaterExtractor => {
@@ -1077,15 +1133,7 @@ impl Renderer {
                     for dx in 0..bw {
                         let tx = bx + dx * tile_i;
                         let ty = by + dy * tile_i;
-                        let ch = match (dx, dy) {
-                            (1, 1) => '≈',
-                            (0, 0) => '╔',
-                            (2, 0) => '╗',
-                            (0, 2) => '╚',
-                            (2, 2) => '╝',
-                            (1, _) => '═',
-                            _ => '║',
-                        };
+                        let ch = box_frame_glyph(dx, dy, bw, bh, '≈', '~');
                         self.draw_glyph_centered(
                             tx + tile_i / 2,
                             ty + tile_i / 2,
@@ -1123,12 +1171,14 @@ impl Renderer {
                     for dx in 0..bw {
                         let tx = bx + dx * tile_i;
                         let ty = by + dy * tile_i;
-                        let ch = match (dx, dy) {
-                            (1, 1) => '▲',
-                            (0, 0) | (2, 0) | (0, 2) | (2, 2) => '▓',
-                            _ => '♦',
+                        let ch = if dx == bw / 2 && dy == bh / 2 {
+                            '▲'
+                        } else if (dx == 0 || dx == bw - 1) && (dy == 0 || dy == bh - 1) {
+                            '▓'
+                        } else {
+                            '♦'
                         };
-                        let col = if dx == 1 && dy == 1 {
+                        let col = if dx == bw / 2 && dy == bh / 2 {
                             accent
                         } else {
                             accent.dim(0.65)
@@ -1143,7 +1193,7 @@ impl Renderer {
                     }
                 }
             }
-            // Enclosed pressurized domes
+            // Enclosed pressurized domes (supports Small / Medium / Large / Huge tiers)
             _ => {
                 let floor_bg = if b.pressurized {
                     pal::FLOOR_INT.blend(accent, 0.08)
@@ -1217,6 +1267,18 @@ impl Renderer {
             }
         }
 
+        // Tier badge in top-left corner for upgraded Medium/Large/Huge structures
+        if b.tier != BuildingTier::Small && bw >= 2 {
+            let badge = match b.tier {
+                BuildingTier::Medium => 'M',
+                BuildingTier::Large => 'L',
+                BuildingTier::Huge => 'H',
+                BuildingTier::Small => ' ',
+            };
+            self.fill_rect(Rect::new(bx + 1, by + 1, 11, 11), Color::rgb(16, 22, 32));
+            self.draw_glyph_centered(bx + 6, by + 6, badge, small_sz.max(9), pal::WARN);
+        }
+
         // Status warning badge in top-right corner of building
         if !b.enabled {
             self.draw_glyph_centered(
@@ -1239,6 +1301,26 @@ impl Renderer {
                 pal::WARN,
             );
         }
+    }
+}
+
+fn box_frame_glyph(dx: i32, dy: i32, bw: i32, bh: i32, center_ch: char, fill_ch: char) -> char {
+    if dx == bw / 2 && dy == bh / 2 {
+        center_ch
+    } else if dx == 0 && dy == 0 {
+        '╔'
+    } else if dx == bw - 1 && dy == 0 {
+        '╗'
+    } else if dx == 0 && dy == bh - 1 {
+        '╚'
+    } else if dx == bw - 1 && dy == bh - 1 {
+        '╝'
+    } else if dy == 0 || dy == bh - 1 {
+        '═'
+    } else if dx == 0 || dx == bw - 1 {
+        '║'
+    } else {
+        fill_ch
     }
 }
 
@@ -1269,6 +1351,29 @@ fn corridor_glyph(world: &World, p: Pos) -> char {
         | (true, false, false, false)
         | (false, true, false, false) => '║',
         _ => '═',
+    }
+}
+
+fn cable_glyph(world: &World, p: Pos) -> char {
+    let conn = |q: Pos| -> bool { world.tile_at(q).building_id.is_some() };
+    let n = conn(Pos::new(p.x, p.y - 1));
+    let s = conn(Pos::new(p.x, p.y + 1));
+    let e = conn(Pos::new(p.x + 1, p.y));
+    let w = conn(Pos::new(p.x - 1, p.y));
+    match (n, s, e, w) {
+        (true, true, true, true) => '┼',
+        (true, true, true, false) => '├',
+        (true, true, false, true) => '┤',
+        (true, false, true, true) => '┴',
+        (false, true, true, true) => '┬',
+        (true, false, true, false) => '└',
+        (true, false, false, true) => '┘',
+        (false, true, true, false) => '┌',
+        (false, true, false, true) => '┐',
+        (true, true, false, false)
+        | (true, false, false, false)
+        | (false, true, false, false) => '│',
+        _ => '─',
     }
 }
 

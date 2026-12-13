@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::sim;
+use crate::sound::Sfx;
 use crate::types::{
     add_delivered, pal, AgentKind, AgentTask, BotKind, Building, BuildingKind, ColonistRole,
-    ComponentKind, Pos, ResourceKind, VisualEffect, World,
+    ComponentKind, DistressAidKind, Pos, ResourceKind, VisualEffect, World,
 };
 
 pub fn step_agents(world: &mut World, dt: f32) {
@@ -43,14 +44,23 @@ pub fn step_agents(world: &mut World, dt: f32) {
     }
 
     // Handle any defeated intruders or perished colonists
-    let dead: Vec<(u32, String, Pos, Option<u32>, bool)> = world
+    let dead: Vec<(u32, String, Pos, Option<u32>, bool, bool)> = world
         .agents
         .iter()
         .filter(|a| a.kind.is_human() && a.health <= 0.0)
-        .map(|a| (a.id, a.name.clone(), a.pos, a.carrying, a.hostile))
+        .map(|a| {
+            (
+                a.id,
+                a.name.clone(),
+                a.pos,
+                a.carrying,
+                a.hostile,
+                a.is_tourist || a.is_distress_guest,
+            )
+        })
         .collect();
 
-    for (aid, name, pos, carried, hostile) in dead {
+    for (aid, name, pos, carried, hostile, is_guest) in dead {
         if let Some(iid) = carried {
             if let Some(it) = world.item_mut(iid) {
                 it.carried_by = None;
@@ -61,7 +71,15 @@ pub fn step_agents(world: &mut World, dt: f32) {
         world.agents.retain(|a| a.id != aid);
         if hostile {
             world.push_log(format!("Armed intruder {} neutralized!", name), pal::GOOD);
+        } else if is_guest {
+            sim::adjust_reputation(world, -6.0);
+            world.play_sfx(Sfx::AlertDanger);
+            world.push_log(
+                format!("ALERT: Colony visitor {} perished (-Reputation)!", name),
+                pal::DANGER,
+            );
         } else {
+            world.play_sfx(Sfx::AlertDanger);
             world.push_log(format!("ALERT: Colonist {} has perished!", name), pal::DANGER);
         }
     }
@@ -92,7 +110,8 @@ fn reconcile_reservations(world: &mut World) {
                     active_items.insert((iid, a.id));
                 }
             }
-            AgentTask::RepairBuilding { spares_item, .. } => {
+            AgentTask::RepairBuilding { spares_item, .. }
+            | AgentTask::RepairDistressShip { spares_item, .. } => {
                 if let Some(iid) = spares_item {
                     active_items.insert((iid, a.id));
                 }
@@ -137,6 +156,7 @@ fn reconcile_reservations(world: &mut World) {
 }
 
 fn update_needs(world: &mut World, agent_id: u32, dt: f32) {
+    let classic = world.config.is_classic();
     let Some((pos, hostile)) = world.agent(agent_id).map(|a| (a.pos, a.hostile)) else {
         return;
     };
@@ -151,6 +171,9 @@ fn update_needs(world: &mut World, agent_id: u32, dt: f32) {
     if a.attack_cooldown > 0.0 {
         a.attack_cooldown = (a.attack_cooldown - dt).max(0.0);
     }
+    if (a.is_tourist || a.is_distress_guest) && a.stay_timer > 0.0 {
+        a.stay_timer = (a.stay_timer - dt).max(0.0);
+    }
 
     match a.kind {
         AgentKind::Human(_) => {
@@ -164,7 +187,7 @@ fn update_needs(world: &mut World, agent_id: u32, dt: f32) {
                 if is_pressurized {
                     a.oxygen = (a.oxygen + 24.0 * dt).min(100.0);
                 } else {
-                    a.oxygen = (a.oxygen - 1.2 * dt).max(0.0);
+                    a.oxygen = (a.oxygen - 1.0 * dt).max(0.0);
                     if a.oxygen <= 0.1 {
                         a.health = (a.health - 4.0 * dt).max(0.0);
                     }
@@ -209,7 +232,15 @@ fn update_needs(world: &mut World, agent_id: u32, dt: f32) {
                 a.health = (a.health - 0.4 * dt).max(0.0);
             }
 
-            if a.oxygen > 60.0 && a.nutrition > 40.0 && a.hydration > 40.0 && a.health > 65.0 {
+            // In Classic (PB1 Strict) mode, colonists NEVER regenerate health on their own!
+            // Infected colonists also never passively regenerate until cured.
+            if !classic
+                && !a.infected
+                && a.oxygen > 60.0
+                && a.nutrition > 40.0
+                && a.hydration > 40.0
+                && a.health > 65.0
+            {
                 a.health = (a.health + 0.35 * dt).min(100.0);
             }
         }
@@ -223,19 +254,22 @@ fn update_needs(world: &mut World, agent_id: u32, dt: f32) {
 }
 
 fn check_urgent_interrupt(world: &mut World, agent_id: u32) {
-    let Some((kind, pos, hostile, o2, hp, nutr, hydr, slp, task)) = world.agent(agent_id).map(|a| {
-        (
-            a.kind,
-            a.pos,
-            a.hostile,
-            a.oxygen,
-            a.health,
-            a.nutrition,
-            a.hydration,
-            a.sleep,
-            a.task.clone(),
-        )
-    }) else {
+    let Some((kind, pos, hostile, infected, o2, hp, nutr, hydr, slp, task)) =
+        world.agent(agent_id).map(|a| {
+            (
+                a.kind,
+                a.pos,
+                a.hostile,
+                a.infected,
+                a.oxygen,
+                a.health,
+                a.nutrition,
+                a.hydration,
+                a.sleep,
+                a.task.clone(),
+            )
+        })
+    else {
         return;
     };
 
@@ -247,7 +281,9 @@ fn check_urgent_interrupt(world: &mut World, agent_id: u32) {
     let disaster = world.disaster_imminent();
 
     // 1) Imminent/active disaster while outdoors -> immediately evacuate indoors!
-    if disaster && !tile.is_interior && !matches!(task, AgentTask::SeekShelter | AgentTask::SeekOxygen)
+    if disaster
+        && !tile.is_interior
+        && !matches!(task, AgentTask::SeekShelter | AgentTask::SeekOxygen)
     {
         abort_task(world, agent_id);
         if let Some(a_mut) = world.agent_mut(agent_id) {
@@ -262,7 +298,9 @@ fn check_urgent_interrupt(world: &mut World, agent_id: u32) {
     }
 
     // 2) Low oxygen outside a pressurized dome
-    if o2 < 42.0 && !tile.is_pressurized && !matches!(task, AgentTask::SeekOxygen | AgentTask::SeekShelter)
+    if o2 < 42.0
+        && !tile.is_pressurized
+        && !matches!(task, AgentTask::SeekOxygen | AgentTask::SeekShelter)
     {
         abort_task(world, agent_id);
         if let Some(a_mut) = world.agent_mut(agent_id) {
@@ -272,10 +310,13 @@ fn check_urgent_interrupt(world: &mut World, agent_id: u32) {
         return;
     }
 
-    // 3) Guards immediately intercept revealed intruders (unless critically injured or suffocating)
+    // 3) Guards immediately engage ONLY revealed (already attacking) intruders
     if kind == AgentKind::Human(ColonistRole::Guard)
         && hp >= 35.0
-        && !matches!(task, AgentTask::FightIntruder { .. } | AgentTask::SeekOxygen | AgentTask::SeekShelter)
+        && !matches!(
+            task,
+            AgentTask::FightIntruder { .. } | AgentTask::SeekOxygen | AgentTask::SeekShelter
+        )
     {
         if let Some(target_id) = find_nearest_revealed_hostile(world, pos) {
             abort_task(world, agent_id);
@@ -287,7 +328,7 @@ fn check_urgent_interrupt(world: &mut World, agent_id: u32) {
         }
     }
 
-    // Don't interrupt active survival or combat tasks
+    // Don't interrupt active survival, departure, or combat tasks
     if matches!(
         task,
         AgentTask::SeekOxygen
@@ -297,11 +338,12 @@ fn check_urgent_interrupt(world: &mut World, agent_id: u32) {
             | AgentTask::Sleep { .. }
             | AgentTask::SeekHeal { .. }
             | AgentTask::FightIntruder { .. }
+            | AgentTask::DepartToPad { .. }
     ) {
         return;
     }
 
-    if hp < 45.0 {
+    if hp < 45.0 || (infected && hp < 85.0) {
         if let Some(bed_id) = find_available_component(world, pos, ComponentKind::MedicalBed) {
             abort_task(world, agent_id);
             assign_seek_heal(world, agent_id, bed_id);
@@ -386,7 +428,6 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 let a = world.agent(agent_id).unwrap();
                 (a.pos, a.kind.is_bot())
             };
-            // If the player tightened Idle Bot Airlock Range live, re-evaluate immediately
             if is_bot && !world.tile_at(target).is_interior {
                 let max_r = world.recruitment.bot_airlock_range as i32;
                 let airlocks = airlock_positions(world);
@@ -446,9 +487,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             }
         }
         AgentTask::Eat { item_id, table_pos } => {
-            let (pos, carrying) = {
+            let (pos, carrying, is_distress) = {
                 let a = world.agent(agent_id).unwrap();
-                (a.pos, a.carrying)
+                (a.pos, a.carrying, a.is_distress_guest)
             };
             if carrying != Some(item_id) {
                 let Some(item_pos) = world
@@ -483,6 +524,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                             }
                         }
                     }
+                    if is_distress {
+                        sim::mark_distress_aid_fulfilled(world, DistressAidKind::Food);
+                    }
                     finish_task(world, agent_id, 0.2);
                 } else if !follow_path_to(world, agent_id, &[dest], dt) {
                     if let Some(a) = world.agent_mut(agent_id) {
@@ -504,7 +548,10 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 finish_task(world, agent_id, 0.4);
                 return;
             }
-            let pos = world.agent(agent_id).unwrap().pos;
+            let (pos, is_distress) = {
+                let a = world.agent(agent_id).unwrap();
+                (a.pos, a.is_distress_guest)
+            };
             if pos == cpos {
                 if let Some(c) = world.component_mut(comp_id) {
                     c.occupied_by = Some(agent_id);
@@ -517,6 +564,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                     true
                 };
                 if done {
+                    if is_distress {
+                        sim::mark_distress_aid_fulfilled(world, DistressAidKind::Water);
+                    }
                     finish_task(world, agent_id, 0.2);
                 }
             } else if !follow_path_to(world, agent_id, &[cpos], dt) {
@@ -528,20 +578,27 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 finish_task(world, agent_id, 0.3);
                 return;
             };
-            let pos = world.agent(agent_id).unwrap().pos;
+            let (pos, is_distress) = {
+                let a = world.agent(agent_id).unwrap();
+                (a.pos, a.is_distress_guest)
+            };
             if pos == cpos {
                 if let Some(c) = world.component_mut(comp_id) {
                     c.occupied_by = Some(agent_id);
                 }
+                let goal = if is_distress { 86.0 } else { 98.0 };
                 let done = if let Some(a) = world.agent_mut(agent_id) {
                     a.sleep = (a.sleep + 15.0 * dt).min(100.0);
                     a.morale = (a.morale + 1.5 * dt).min(100.0);
                     a.status_text = "Sleeping".to_string();
-                    a.sleep >= 98.0
+                    a.sleep >= goal
                 } else {
                     true
                 };
                 if done {
+                    if is_distress {
+                        sim::mark_distress_aid_fulfilled(world, DistressAidKind::Sleep);
+                    }
                     finish_task(world, agent_id, 0.2);
                 }
             } else if !follow_path_to(world, agent_id, &[cpos], dt) {
@@ -557,7 +614,10 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 finish_task(world, agent_id, 0.4);
                 return;
             }
-            let pos = world.agent(agent_id).unwrap().pos;
+            let (pos, is_distress) = {
+                let a = world.agent(agent_id).unwrap();
+                (a.pos, a.is_distress_guest)
+            };
             if pos == cpos {
                 if let Some(c) = world.component_mut(comp_id) {
                     c.occupied_by = Some(agent_id);
@@ -572,6 +632,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                     true
                 };
                 if done {
+                    if is_distress {
+                        sim::mark_distress_aid_fulfilled(world, DistressAidKind::Recreation);
+                    }
                     finish_task(world, agent_id, 0.2);
                 }
             } else if !follow_path_to(world, agent_id, &[cpos], dt) {
@@ -583,19 +646,34 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 finish_task(world, agent_id, 0.3);
                 return;
             };
-            let pos = world.agent(agent_id).unwrap().pos;
+            let classic = world.config.is_classic();
+            let (pos, is_distress) = {
+                let a = world.agent(agent_id).unwrap();
+                (a.pos, a.is_distress_guest)
+            };
             if pos == cpos {
                 if let Some(c) = world.component_mut(comp_id) {
                     c.occupied_by = Some(agent_id);
                 }
                 let done = if let Some(a) = world.agent_mut(agent_id) {
-                    a.health = (a.health + 1.8 * dt).min(100.0);
-                    a.status_text = "Resting in Sick Bay".to_string();
-                    a.health >= 98.0
+                    // In Classic Strict mode or while infected, bed rest alone does NOT heal;
+                    // the patient awaits a Medic carrying Medical Supplies.
+                    if !classic && !a.infected {
+                        a.health = (a.health + 1.8 * dt).min(100.0);
+                        a.status_text = "Resting in Sick Bay".to_string();
+                    } else if a.infected {
+                        a.status_text = "Quarantined — Awaiting Medic + Meds".to_string();
+                    } else {
+                        a.status_text = "Awaiting Medic + Med Supplies".to_string();
+                    }
+                    a.health >= 98.0 && !a.infected
                 } else {
                     true
                 };
                 if done {
+                    if is_distress {
+                        sim::mark_distress_aid_fulfilled(world, DistressAidKind::Medical);
+                    }
                     finish_task(world, agent_id, 0.2);
                 }
             } else if !follow_path_to(world, agent_id, &[cpos], dt) {
@@ -607,17 +685,22 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             bed_comp,
             med_item,
         } => {
-            let Some((pat_pos, pat_hp, pat_in_bed)) = world.agent(patient_id).map(|p| {
-                (
-                    p.pos,
-                    p.health,
-                    matches!(p.task, AgentTask::SeekHeal { comp_id } if comp_id == bed_comp),
-                )
-            }) else {
+            let classic = world.config.is_classic();
+            let Some((pat_pos, pat_hp, pat_inf, pat_distress, pat_in_bed)) =
+                world.agent(patient_id).map(|p| {
+                    (
+                        p.pos,
+                        p.health,
+                        p.infected,
+                        p.is_distress_guest,
+                        matches!(p.task, AgentTask::SeekHeal { comp_id } if comp_id == bed_comp),
+                    )
+                })
+            else {
                 abort_task(world, agent_id);
                 return;
             };
-            if !pat_in_bed || pat_hp >= 99.0 {
+            if !pat_in_bed || (pat_hp >= 99.0 && !pat_inf) {
                 abort_task(world, agent_id);
                 return;
             }
@@ -633,6 +716,8 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 (a.pos, a.carrying)
             };
 
+            let med_required = classic || pat_inf;
+
             if let Some(iid) = med_item {
                 if carrying != Some(iid) {
                     if let Some(ipos) = world
@@ -643,7 +728,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                         if pos == ipos {
                             pickup_item(world, agent_id, iid);
                         } else if !follow_path_to(world, agent_id, &[ipos], dt) {
-                            if let Some(a) = world.agent_mut(agent_id) {
+                            if med_required {
+                                abort_task(world, agent_id);
+                            } else if let Some(a) = world.agent_mut(agent_id) {
                                 a.task = AgentTask::TreatPatient {
                                     patient_id,
                                     bed_comp,
@@ -651,6 +738,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                                 };
                             }
                         }
+                        return;
+                    } else if med_required {
+                        abort_task(world, agent_id);
                         return;
                     } else if let Some(a) = world.agent_mut(agent_id) {
                         a.task = AgentTask::TreatPatient {
@@ -660,6 +750,9 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                         };
                     }
                 }
+            } else if med_required {
+                abort_task(world, agent_id);
+                return;
             }
 
             if pos.manhattan(bed_pos) <= 1 {
@@ -672,24 +765,42 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 let has_cabinet = world.components.iter().any(|c| {
                     c.built && c.building_id == host_bid && c.kind == ComponentKind::MedicalCabinet
                 });
-                let base_rate = if carrying.is_some() { 22.0 } else { 8.5 };
+                let base_rate = if carrying.is_some() { 24.0 } else { 8.5 };
                 let rate = if has_cabinet {
                     base_rate * 1.35
                 } else {
                     base_rate
                 };
                 if let Some(a) = world.agent_mut(agent_id) {
-                    a.status_text = "Treating patient".to_string();
+                    a.status_text = if pat_inf {
+                        "Curing Space Plague".to_string()
+                    } else {
+                        "Treating patient".to_string()
+                    };
                 }
-                let healed = if let Some(p) = world.agent_mut(patient_id) {
+                let (healed, cured_name) = if let Some(p) = world.agent_mut(patient_id) {
                     p.health = (p.health + rate * dt).min(100.0);
-                    p.health >= 99.0
+                    let done = p.health >= 99.0;
+                    let cured = if done && p.infected {
+                        p.infected = false;
+                        p.infection_timer = 0.0;
+                        Some(p.name.clone())
+                    } else {
+                        None
+                    };
+                    (done, cured)
                 } else {
-                    true
+                    (true, None)
                 };
                 if healed {
                     if let Some(iid) = carrying {
                         sim::remove_item(world, iid);
+                    }
+                    if let Some(name) = cured_name {
+                        world.push_log(format!("Medic cured {} of Space Plague!", name), pal::GOOD);
+                    }
+                    if pat_distress {
+                        sim::mark_distress_aid_fulfilled(world, DistressAidKind::Medical);
                     }
                     finish_task(world, agent_id, 0.2);
                 }
@@ -732,10 +843,11 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             item_id,
             building_id,
         } => {
+            let classic = world.config.is_classic();
             let Some((built, missing, targets)) = world.building(building_id).map(|b| {
                 (
                     b.built,
-                    b.missing_materials(),
+                    b.missing_materials(classic),
                     approach_tiles_for_building(world, b),
                 )
             }) else {
@@ -785,10 +897,14 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             comp_id,
             for_construction,
         } => {
+            let classic = world.config.is_classic();
             let Some((cpos, still_needs)) = world.component(comp_id).and_then(|c| {
                 let item_kind = world.item(item_id)?.kind;
                 let needs = if for_construction {
-                    !c.built && c.missing_materials().iter().any(|(k, _)| *k == item_kind)
+                    !c.built
+                        && c.missing_materials(classic)
+                            .iter()
+                            .any(|(k, _)| *k == item_kind)
                 } else {
                     c.built && c.missing_recipe_inputs().contains(&item_kind)
                 };
@@ -873,12 +989,13 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             }
         }
         AgentTask::BuildBuilding { building_id } => {
+            let classic = world.config.is_classic();
             let Some((built, ready, targets, bname)) = world.building(building_id).map(|b| {
                 (
                     b.built,
-                    b.all_materials_delivered(),
+                    b.all_materials_delivered(classic),
                     approach_tiles_for_building(world, b),
-                    b.kind.name(),
+                    b.kind.tiered_name(b.tier),
                 )
             }) else {
                 finish_task(world, agent_id, 0.2);
@@ -899,9 +1016,10 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 let rate = if is_bot { 1.55 } else { 1.0 };
                 let completed = if let Some(b) = world.building_mut(building_id) {
                     b.build_progress += rate * dt;
-                    if b.build_progress >= b.kind.build_work() {
+                    let work_needed = b.build_work();
+                    if b.build_progress >= work_needed {
                         b.built = true;
-                        b.build_progress = b.kind.build_work();
+                        b.build_progress = work_needed;
                         b.condition = 100.0;
                         true
                     } else {
@@ -911,7 +1029,10 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                     false
                 };
                 if completed {
-                    world.grid_dirty = true;
+                    // Rebuild immediately & guarantee NO unit (builder or bystander) is ever walled in!
+                    sim::rebuild_grid_and_networks(world);
+                    rescue_enclosed_agents(world, building_id);
+                    world.play_sfx(Sfx::BuildComplete);
                     world.push_log(format!("Completed construction: {}", bname), pal::GOOD);
                     finish_task(world, agent_id, 0.1);
                 }
@@ -920,10 +1041,15 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             }
         }
         AgentTask::BuildComponent { comp_id } => {
-            let Some((built, ready, cpos, cname)) = world
-                .component(comp_id)
-                .map(|c| (c.built, c.all_materials_delivered(), c.pos, c.kind.name()))
-            else {
+            let classic = world.config.is_classic();
+            let Some((built, ready, cpos, cname)) = world.component(comp_id).map(|c| {
+                (
+                    c.built,
+                    c.all_materials_delivered(classic),
+                    c.pos,
+                    c.kind.name(),
+                )
+            }) else {
                 finish_task(world, agent_id, 0.2);
                 return;
             };
@@ -954,6 +1080,7 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 };
                 if completed {
                     world.grid_dirty = true;
+                    world.play_sfx(Sfx::BuildComplete);
                     world.push_log(format!("Installed component: {}", cname), pal::GOOD);
                     finish_task(world, agent_id, 0.1);
                 }
@@ -965,12 +1092,16 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             building_id,
             spares_item,
         } => {
+            if world.config.is_classic() && spares_item.is_none() {
+                abort_task(world, agent_id);
+                return;
+            }
             let Some((built, cond, targets, bname)) = world.building(building_id).map(|b| {
                 (
                     b.built,
                     b.condition,
                     approach_tiles_for_building(world, b),
-                    b.kind.name(),
+                    b.kind.tiered_name(b.tier),
                 )
             }) else {
                 abort_task(world, agent_id);
@@ -1026,7 +1157,77 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                         sim::remove_item(world, iid);
                     }
                     world.grid_dirty = true;
+                    world.play_sfx(Sfx::BuildComplete);
                     world.push_log(format!("Repaired {}", bname), pal::GOOD);
+                    finish_task(world, agent_id, 0.2);
+                }
+            } else if targets.is_empty() || !follow_path_to(world, agent_id, &targets, dt) {
+                abort_task(world, agent_id);
+            }
+        }
+        AgentTask::RepairDistressShip {
+            pad_id,
+            spares_item,
+        } => {
+            let still_needed = world
+                .active_distress
+                .as_ref()
+                .map(|m| {
+                    m.pad_id == pad_id
+                        && m.needs.contains(&DistressAidKind::Repair)
+                        && !m.fulfilled.contains(&DistressAidKind::Repair)
+                })
+                .unwrap_or(false);
+            if !still_needed {
+                abort_task(world, agent_id);
+                return;
+            }
+            let Some(targets) = world
+                .building(pad_id)
+                .map(|b| approach_tiles_for_building(world, b))
+            else {
+                abort_task(world, agent_id);
+                return;
+            };
+            let (pos, carrying) = {
+                let a = world.agent(agent_id).unwrap();
+                (a.pos, a.carrying)
+            };
+            if let Some(iid) = spares_item {
+                if carrying != Some(iid) {
+                    if let Some(ipos) = world
+                        .item(iid)
+                        .filter(|i| i.carried_by.is_none())
+                        .map(|i| i.pos)
+                    {
+                        if pos == ipos {
+                            pickup_item(world, agent_id, iid);
+                        } else if !follow_path_to(world, agent_id, &[ipos], dt) {
+                            abort_task(world, agent_id);
+                        }
+                        return;
+                    } else {
+                        abort_task(world, agent_id);
+                        return;
+                    }
+                }
+            }
+            if targets.contains(&pos) {
+                if let Some(a) = world.agent_mut(agent_id) {
+                    a.status_text = "Repairing Distress Ship".to_string();
+                }
+                let rate = if spares_item.is_some() { 1.0 } else { 0.45 };
+                let done = if let Some(ref mut m) = world.active_distress {
+                    m.repair_progress += rate * dt;
+                    m.repair_progress >= 5.5
+                } else {
+                    true
+                };
+                if done {
+                    if let Some(iid) = carrying {
+                        sim::remove_item(world, iid);
+                    }
+                    sim::mark_distress_aid_fulfilled(world, DistressAidKind::Repair);
                     finish_task(world, agent_id, 0.2);
                 }
             } else if targets.is_empty() || !follow_path_to(world, agent_id, &targets, dt) {
@@ -1041,7 +1242,7 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 finish_task(world, agent_id, 0.3);
                 return;
             };
-            if !op || world.stats.resource_counts[ResourceKind::Ore.idx()] >= 24 {
+            if !op || world.stats.resource_counts[ResourceKind::Ore.idx()] >= 26 {
                 finish_task(world, agent_id, 0.3);
                 return;
             }
@@ -1070,7 +1271,7 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                     false
                 };
                 if produced {
-                    sim::spawn_item(world, ResourceKind::Ore, pos);
+                    sim::spawn_item(world, ResourceKind::Ore, pos, false);
                     finish_task(world, agent_id, 0.15);
                 }
             } else if targets.is_empty() || !follow_path_to(world, agent_id, &targets, dt) {
@@ -1126,7 +1327,7 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                     if ckind == ComponentKind::BotWorkbench {
                         sim::spawn_bot(world, bot_recipe, cpos);
                     } else if let Some(out) = ckind.output() {
-                        sim::spawn_item(world, out, cpos);
+                        sim::spawn_item(world, out, cpos, false);
                     }
                     finish_task(world, agent_id, 0.15);
                 }
@@ -1184,7 +1385,10 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 } else {
                     "Guard".to_string()
                 };
-                world.push_log(format!("Guard {} equipped a Laser Pistol.", gname), pal::UI_ACCENT);
+                world.push_log(
+                    format!("Guard {} equipped a Laser Pistol.", gname),
+                    pal::UI_ACCENT,
+                );
                 finish_task(world, agent_id, 0.1);
             } else if !follow_path_to(world, agent_id, &[ipos], dt) {
                 abort_task(world, agent_id);
@@ -1222,12 +1426,13 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 if cd <= 0.0 {
                     let dmg = if armed { 25.0 } else { 12.0 };
                     if let Some(a) = world.agent_mut(agent_id) {
-                        a.attack_cooldown = if armed { 0.90 } else { 1.15 };
+                        a.attack_cooldown = if armed { 0.85 } else { 1.10 };
                     }
                     if let Some(t) = world.agent_mut(target_id) {
                         t.health = (t.health - dmg).max(0.0);
                     }
                     if armed {
+                        world.play_sfx(Sfx::GunShot);
                         world.effects.push(VisualEffect::GunShot {
                             from: (pos.x as f32 + 0.5, pos.y as f32 + 0.5),
                             to: (tpos.x as f32 + 0.5, tpos.y as f32 + 0.5),
@@ -1248,36 +1453,53 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                 (a.pos, a.disguised, a.armed, a.attack_cooldown, a.name.clone())
             };
 
-            if disguised {
-                if world.tile_at(pos).is_interior {
-                    if let Some(a) = world.agent_mut(agent_id) {
-                        a.disguised = false;
-                        a.status_text = "Attacking Colony!".to_string();
-                    }
-                    world.push_log(
-                        format!(
-                            "INTRUDER ALERT: {} drew a weapon inside the colony!",
-                            name
-                        ),
-                        pal::DANGER,
-                    );
-                } else {
-                    let targets = nearest_shelter_tiles(world, pos, 6);
-                    if !targets.is_empty() {
-                        let _ = follow_path_to(world, agent_id, &targets, dt);
-                    } else if let Some(a) = world.agent_mut(agent_id) {
-                        a.disguised = false;
-                    }
-                    return;
-                }
-            }
-
             let victim = world
                 .agents
                 .iter()
                 .filter(|v| !v.hostile && v.kind.is_human() && v.health > 0.0)
                 .min_by_key(|v| v.pos.manhattan(pos))
                 .map(|v| (v.id, v.pos));
+
+            // Disguised raiders act like harmless Tourists until inside the colony and ready to strike!
+            if disguised {
+                let in_base = world.tile_at(pos).is_interior;
+                let can_ambush = victim
+                    .map(|(_, vpos)| {
+                        pos.manhattan(vpos) <= 4
+                            && world.tile_at(pos).is_interior == world.tile_at(vpos).is_interior
+                    })
+                    .unwrap_or(false);
+
+                if in_base && can_ambush {
+                    if let Some(a) = world.agent_mut(agent_id) {
+                        a.disguised = false;
+                        a.status_text = "Attacking Colony!".to_string();
+                    }
+                    world.play_sfx(Sfx::AlertDanger);
+                    world.push_log(
+                        format!(
+                            "INTRUDER ALERT: Disguised visitor {} drew a weapon and opened fire!",
+                            name
+                        ),
+                        pal::DANGER,
+                    );
+                } else {
+                    if let Some(a) = world.agent_mut(agent_id) {
+                        a.status_text = "Sightseeing".to_string();
+                    }
+                    if !in_base {
+                        let targets = nearest_shelter_tiles(world, pos, 6);
+                        if !targets.is_empty() && follow_path_to(world, agent_id, &targets, dt) {
+                            return;
+                        }
+                    }
+                    if let Some((_, vpos)) = victim {
+                        let adj = walkable_adjacent_or_self(world, vpos);
+                        let _ = follow_path_to(world, agent_id, &adj, dt);
+                    }
+                    return;
+                }
+            }
 
             let Some((vid, vpos)) = victim else {
                 return;
@@ -1298,6 +1520,7 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
                     if let Some(v) = world.agent_mut(vid) {
                         v.health = (v.health - 13.0).max(0.0);
                     }
+                    world.play_sfx(Sfx::GunShot);
                     world.effects.push(VisualEffect::GunShot {
                         from: (pos.x as f32 + 0.5, pos.y as f32 + 0.5),
                         to: (vpos.x as f32 + 0.5, vpos.y as f32 + 0.5),
@@ -1307,6 +1530,76 @@ fn step_agent_task(world: &mut World, agent_id: u32, dt: f32) {
             } else {
                 let adj = walkable_adjacent_or_self(world, vpos);
                 let _ = follow_path_to(world, agent_id, &adj, dt);
+            }
+        }
+        AgentTask::TouristSightsee { target, mut timer } => {
+            let (pos, pad_opt) = {
+                let a = world.agent(agent_id).unwrap();
+                (a.pos, a.home_pad_id)
+            };
+            timer -= dt;
+            if timer <= 0.0 {
+                if let Some(pad_id) = pad_opt {
+                    if let Some(a) = world.agent_mut(agent_id) {
+                        a.task = AgentTask::DepartToPad { pad_id };
+                        a.status_text = "Returning to Shuttle".to_string();
+                    }
+                } else {
+                    world.agents.retain(|a| a.id != agent_id);
+                }
+                return;
+            }
+            if let Some(a) = world.agent_mut(agent_id) {
+                a.status_text = "Sightseeing".to_string();
+            }
+            if let Some(dest) = target {
+                if pos == dest || !follow_path_to(world, agent_id, &[dest], dt) {
+                    if let Some(a) = world.agent_mut(agent_id) {
+                        a.task = AgentTask::TouristSightsee {
+                            target: None,
+                            timer,
+                        };
+                    }
+                } else if let Some(a) = world.agent_mut(agent_id) {
+                    a.task = AgentTask::TouristSightsee {
+                        target: Some(dest),
+                        timer,
+                    };
+                }
+            } else {
+                let next_t = nearest_pressurized_tiles(world, pos, 10);
+                let pick = if !next_t.is_empty() {
+                    let i = world.rand_range(next_t.len());
+                    Some(next_t[i])
+                } else {
+                    pick_wander_tile(world, pos, false)
+                };
+                if let Some(a) = world.agent_mut(agent_id) {
+                    a.task = AgentTask::TouristSightsee {
+                        target: pick,
+                        timer,
+                    };
+                }
+            }
+        }
+        AgentTask::DepartToPad { pad_id } => {
+            let pos = world.agent(agent_id).unwrap().pos;
+            let Some(targets) = world
+                .building(pad_id)
+                .map(|b| approach_tiles_for_building(world, b))
+            else {
+                world.agents.retain(|a| a.id != agent_id);
+                return;
+            };
+            if targets.contains(&pos) || targets.is_empty() {
+                world.agents.retain(|a| a.id != agent_id);
+                return;
+            }
+            if !follow_path_to(world, agent_id, &targets, dt) {
+                // Couldn't reach pad (e.g. storm lock); wait briefly
+                if let Some(a) = world.agent_mut(agent_id) {
+                    a.status_text = "Awaiting Shuttle Boarding".to_string();
+                }
             }
         }
     }
@@ -1338,22 +1631,43 @@ fn pickup_item(world: &mut World, agent_id: u32, item_id: u32) {
 }
 
 fn pick_new_task(world: &mut World, agent_id: u32) {
-    let Some((kind, pos, hostile, armed, o2, hp, nutr, hydr, slp, mor, integ)) =
-        world.agent(agent_id).map(|a| {
-            (
-                a.kind,
-                a.pos,
-                a.hostile,
-                a.armed,
-                a.oxygen,
-                a.health,
-                a.nutrition,
-                a.hydration,
-                a.sleep,
-                a.morale,
-                a.integrity,
-            )
-        })
+    let Some((
+        kind,
+        pos,
+        hostile,
+        is_tourist,
+        is_distress,
+        home_pad,
+        stay_timer,
+        infected,
+        armed,
+        o2,
+        hp,
+        nutr,
+        hydr,
+        slp,
+        mor,
+        integ,
+    )) = world.agent(agent_id).map(|a| {
+        (
+            a.kind,
+            a.pos,
+            a.hostile,
+            a.is_tourist,
+            a.is_distress_guest,
+            a.home_pad_id,
+            a.stay_timer,
+            a.infected,
+            a.armed,
+            a.oxygen,
+            a.health,
+            a.nutrition,
+            a.hydration,
+            a.sleep,
+            a.morale,
+            a.integrity,
+        )
+    })
     else {
         return;
     };
@@ -1368,11 +1682,111 @@ fn pick_new_task(world: &mut World, agent_id: u32) {
     let tile = world.tile_at(pos);
     let disaster = world.disaster_imminent();
 
-    // During imminent disasters, anyone outdoors seeks shelter first
+    // During imminent disasters, anyone outdoors evacuates indoors first
     if disaster && !tile.is_interior {
         if let Some(a) = world.agent_mut(agent_id) {
             a.task = AgentTask::SeekShelter;
             a.status_text = "Evacuating indoors!".to_string();
+        }
+        return;
+    }
+
+    // Special AI for Peaceful Tourists
+    if is_tourist {
+        if stay_timer <= 0.0 {
+            if let Some(pad_id) = home_pad {
+                if let Some(a) = world.agent_mut(agent_id) {
+                    a.task = AgentTask::DepartToPad { pad_id };
+                    a.status_text = "Returning to Shuttle".to_string();
+                }
+            } else {
+                world.agents.retain(|a| a.id != agent_id);
+            }
+            return;
+        }
+        if let Some(a) = world.agent_mut(agent_id) {
+            a.task = AgentTask::TouristSightsee {
+                target: None,
+                timer: stay_timer,
+            };
+        }
+        return;
+    }
+
+    // Special AI for Distress Survivors seeking Colony Aid
+    if is_distress {
+        let mission_opt = world.active_distress.clone();
+        let Some(mission) = mission_opt else {
+            if let Some(pad_id) = home_pad {
+                if let Some(a) = world.agent_mut(agent_id) {
+                    a.task = AgentTask::DepartToPad { pad_id };
+                    a.status_text = "Returning to Vessel".to_string();
+                }
+            } else {
+                world.agents.retain(|a| a.id != agent_id);
+            }
+            return;
+        };
+
+        for &aid in &mission.needs {
+            if mission.fulfilled.contains(&aid) {
+                continue;
+            }
+            match aid {
+                DistressAidKind::Medical if hp < 95.0 => {
+                    if let Some(bed_id) =
+                        find_available_component(world, pos, ComponentKind::MedicalBed)
+                    {
+                        assign_seek_heal(world, agent_id, bed_id);
+                        return;
+                    }
+                }
+                DistressAidKind::Water => {
+                    if let Some(fid) =
+                        find_available_component(world, pos, ComponentKind::WaterFountain)
+                    {
+                        assign_drink(world, agent_id, fid);
+                        return;
+                    }
+                }
+                DistressAidKind::Food => {
+                    if assign_eat(world, agent_id) {
+                        return;
+                    }
+                }
+                DistressAidKind::Sleep => {
+                    if let Some(bid) = find_available_component(world, pos, ComponentKind::Bunk) {
+                        assign_sleep(world, agent_id, bid);
+                        return;
+                    }
+                }
+                DistressAidKind::Recreation => {
+                    if assign_relax(world, agent_id) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Wait inside a pressurized dome while Engineer finishes ship repairs or timer runs
+        if !tile.is_pressurized {
+            let shelter = nearest_pressurized_tiles(world, pos, 4);
+            if !shelter.is_empty() && find_path_to_any(world, pos, &shelter, false).is_some() {
+                if let Some(a) = world.agent_mut(agent_id) {
+                    a.task = AgentTask::SeekOxygen;
+                    a.status_text = "Awaiting Colony Aid".to_string();
+                }
+                return;
+            }
+        }
+        if let Some(dest) = pick_wander_tile(world, pos, true) {
+            if let Some(a) = world.agent_mut(agent_id) {
+                a.task = AgentTask::Wander { target: dest };
+                a.status_text = "Awaiting Colony Aid".to_string();
+            }
+        } else if let Some(a) = world.agent_mut(agent_id) {
+            a.idle_cooldown = 1.0;
         }
         return;
     }
@@ -1387,7 +1801,7 @@ fn pick_new_task(world: &mut World, agent_id: u32) {
                 }
                 return;
             }
-            if hp < 82.0 {
+            if hp < 82.0 || infected {
                 if let Some(bed_id) = find_available_component(world, pos, ComponentKind::MedicalBed)
                 {
                     assign_seek_heal(world, agent_id, bed_id);
@@ -1475,6 +1889,9 @@ fn pick_new_task(world: &mut World, agent_id: u32) {
             }
         }
         AgentKind::Human(ColonistRole::Engineer) => {
+            if assign_repair_distress_ship(world, agent_id) {
+                return;
+            }
             if assign_repair_job(world, agent_id) {
                 return;
             }
@@ -1517,7 +1934,6 @@ fn pick_new_task(world: &mut World, agent_id: u32) {
             }
         }
         AgentKind::Human(ColonistRole::Worker) | AgentKind::Bot(BotKind::Worker) => {
-            // Worker Robots can perform every single task a human Worker performs
             if assign_delivery_job(world, agent_id) {
                 return;
             }
@@ -1547,6 +1963,9 @@ fn pick_new_task(world: &mut World, agent_id: u32) {
             }
         }
         AgentKind::Bot(BotKind::Constructor) => {
+            if assign_repair_distress_ship(world, agent_id) {
+                return;
+            }
             if assign_repair_job(world, agent_id) {
                 return;
             }
@@ -1570,9 +1989,7 @@ fn pick_new_task(world: &mut World, agent_id: u32) {
         }
     }
 
-    // 3) Idle Bot safety behavior:
-    //    - Indoors: wander freely inside the colony without drifting outdoors
-    //    - Outdoors: stay within `bot_airlock_range` of an Airlock (or enter indoors if set to 0)
+    // 3) Idle Bot Airlock Tether safety behavior
     if kind.is_bot() {
         if tile.is_interior {
             if let Some(dest) = pick_wander_tile(world, pos, true) {
@@ -1830,8 +2247,13 @@ fn assign_seek_heal(world: &mut World, agent_id: u32, comp_id: u32) {
 
 fn assign_eat(world: &mut World, agent_id: u32) -> bool {
     let pos = world.agent(agent_id).unwrap().pos;
-    let food_id = find_nearest_free_item(world, pos, ResourceKind::Meal)
-        .or_else(|| find_nearest_free_item(world, pos, ResourceKind::Vegetables));
+    // In Classic Strict mode, colonists ONLY eat Prepared Meals (no raw Vegetables!)
+    let food_id = if world.config.is_classic() {
+        find_nearest_free_item(world, pos, ResourceKind::Meal)
+    } else {
+        find_nearest_free_item(world, pos, ResourceKind::Meal)
+            .or_else(|| find_nearest_free_item(world, pos, ResourceKind::Vegetables))
+    };
     let Some(item_id) = food_id else {
         return false;
     };
@@ -1889,6 +2311,7 @@ fn assign_relax(world: &mut World, agent_id: u32) -> bool {
 
 fn assign_treat_patient(world: &mut World, medic_id: u32) -> bool {
     let pos = world.agent(medic_id).unwrap().pos;
+    let classic = world.config.is_classic();
     let patient = world
         .agents
         .iter()
@@ -1900,18 +2323,22 @@ fn assign_treat_patient(world: &mut World, medic_id: u32) -> bool {
                         AgentTask::TreatPatient { patient_id, .. } if patient_id == p.id
                     )
                 });
-                if !already_treated && p.health < 95.0 {
-                    return Some((p.id, comp_id, p.pos.manhattan(pos)));
+                if !already_treated && (p.health < 95.0 || p.infected) {
+                    return Some((p.id, comp_id, p.infected, p.pos.manhattan(pos)));
                 }
             }
             None
         })
-        .min_by_key(|(_, _, d)| *d);
+        .min_by_key(|(_, _, inf, d)| (!*inf, *d));
 
-    let Some((patient_id, bed_comp, _)) = patient else {
+    let Some((patient_id, bed_comp, pat_infected, _)) = patient else {
         return false;
     };
     let med_item = find_nearest_free_item(world, pos, ResourceKind::MedicalSupplies);
+    // Classic Strict mode AND Plague infections strictly require Medical Supplies!
+    if (classic || pat_infected) && med_item.is_none() {
+        return false;
+    }
     if let Some(iid) = med_item {
         if let Some(it) = world.item_mut(iid) {
             it.reserved_by = Some(medic_id);
@@ -1928,9 +2355,62 @@ fn assign_treat_patient(world: &mut World, medic_id: u32) -> bool {
     true
 }
 
+fn assign_repair_distress_ship(world: &mut World, agent_id: u32) -> bool {
+    if world.disaster_imminent() {
+        return false;
+    }
+    let Some(pad_id) = world.active_distress.as_ref().and_then(|m| {
+        if m.needs.contains(&DistressAidKind::Repair)
+            && !m.fulfilled.contains(&DistressAidKind::Repair)
+        {
+            Some(m.pad_id)
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+
+    let already_going = world
+        .agents
+        .iter()
+        .any(|a| matches!(a.task, AgentTask::RepairDistressShip { pad_id: p, .. } if p == pad_id));
+    if already_going {
+        return false;
+    }
+
+    let pos = world.agent(agent_id).unwrap().pos;
+    let targets = world
+        .building(pad_id)
+        .map(|b| approach_tiles_for_building(world, b))
+        .unwrap_or_default();
+    if targets.is_empty() || find_path_to_any(world, pos, &targets, false).is_none() {
+        return false;
+    }
+
+    let spares = find_nearest_free_item(world, pos, ResourceKind::Spares);
+    if world.config.is_classic() && spares.is_none() {
+        return false;
+    }
+    if let Some(iid) = spares {
+        if let Some(it) = world.item_mut(iid) {
+            it.reserved_by = Some(agent_id);
+        }
+    }
+    if let Some(a) = world.agent_mut(agent_id) {
+        a.task = AgentTask::RepairDistressShip {
+            pad_id,
+            spares_item: spares,
+        };
+        a.status_text = "Repairing Distress Vessel".to_string();
+    }
+    true
+}
+
 fn assign_repair_job(world: &mut World, agent_id: u32) -> bool {
     let pos = world.agent(agent_id).unwrap().pos;
     let disaster = world.disaster_imminent();
+    let classic = world.config.is_classic();
     let damaged: Vec<(u32, f32, i32)> = world
         .buildings
         .iter()
@@ -1968,7 +2448,8 @@ fn assign_repair_job(world: &mut World, agent_id: u32) -> bool {
             continue;
         }
         let spares = find_nearest_free_item(world, pos, ResourceKind::Spares);
-        if spares.is_none() && cond >= 35.0 {
+        // In Classic Strict mode, Spares are ALWAYS required to repair infrastructure!
+        if spares.is_none() && (classic || cond >= 35.0) {
             continue;
         }
         if let Some(iid) = spares {
@@ -1991,14 +2472,14 @@ fn assign_repair_job(world: &mut World, agent_id: u32) -> bool {
 fn assign_build_job(world: &mut World, agent_id: u32) -> bool {
     let pos = world.agent(agent_id).unwrap().pos;
     let disaster = world.disaster_imminent();
+    let classic = world.config.is_classic();
 
-    // 1) Interior component blueprints ready for installation
     let mut comp_cands: Vec<(u32, Pos, i32)> = world
         .components
         .iter()
         .filter(|c| {
             !c.built
-                && c.all_materials_delivered()
+                && c.all_materials_delivered(classic)
                 && !world
                     .agents
                     .iter()
@@ -2022,13 +2503,12 @@ fn assign_build_job(world: &mut World, agent_id: u32) -> bool {
         return false;
     }
 
-    // 2) Building blueprints with all materials delivered
     let mut bld_cands: Vec<(u32, i32)> = world
         .buildings
         .iter()
         .filter(|b| {
             !b.built
-                && b.all_materials_delivered()
+                && b.all_materials_delivered(classic)
                 && world
                     .agents
                     .iter()
@@ -2060,13 +2540,14 @@ fn assign_build_job(world: &mut World, agent_id: u32) -> bool {
 fn assign_delivery_job(world: &mut World, agent_id: u32) -> bool {
     let pos = world.agent(agent_id).unwrap().pos;
     let disaster = world.disaster_imminent();
+    let classic = world.config.is_classic();
 
     // Priority A: Materials for Component blueprints (always indoors)
     let comp_bp: Vec<(u32, Pos, Vec<(ResourceKind, u8)>)> = world
         .components
         .iter()
         .filter(|c| !c.built)
-        .map(|c| (c.id, c.pos, c.missing_materials()))
+        .map(|c| (c.id, c.pos, c.missing_materials(classic)))
         .collect();
 
     for (cid, cpos, missing) in comp_bp {
@@ -2092,7 +2573,7 @@ fn assign_delivery_job(world: &mut World, agent_id: u32) -> bool {
         }
     }
 
-    // Priority B: Materials for Building blueprints (skip during active/imminent disaster)
+    // Priority B: Materials for Building blueprints
     if !disaster {
         let bld_bp: Vec<(u32, Vec<(ResourceKind, u8)>, Vec<Pos>)> = world
             .buildings
@@ -2101,7 +2582,7 @@ fn assign_delivery_job(world: &mut World, agent_id: u32) -> bool {
             .map(|b| {
                 (
                     b.id,
-                    b.missing_materials(),
+                    b.missing_materials(classic),
                     approach_tiles_for_building(world, b),
                 )
             })
@@ -2133,7 +2614,7 @@ fn assign_delivery_job(world: &mut World, agent_id: u32) -> bool {
         }
     }
 
-    // Priority C: Recipe inputs for built, operational production Components
+    // Priority C: Recipe inputs for built operational production Components
     let mut recipe_cands: Vec<(u8, u32, Pos, ComponentKind, Vec<ResourceKind>)> = world
         .components
         .iter()
@@ -2147,11 +2628,7 @@ fn assign_delivery_job(world: &mut World, agent_id: u32) -> bool {
                     .unwrap_or(false)
         })
         .map(|c| {
-            let prio = if c.kind == ComponentKind::MealMaker {
-                0
-            } else {
-                1
-            };
+            let prio = if c.kind == ComponentKind::MealMaker { 0 } else { 1 };
             (prio, c.id, c.pos, c.kind, c.missing_recipe_inputs())
         })
         .filter(|(_, _, _, _, miss)| !miss.is_empty())
@@ -2258,7 +2735,7 @@ fn assign_operate_component(world: &mut World, agent_id: u32, role: ColonistRole
 }
 
 fn assign_mine_job(world: &mut World, agent_id: u32) -> bool {
-    if world.disaster_imminent() || world.stats.resource_counts[ResourceKind::Ore.idx()] >= 24 {
+    if world.disaster_imminent() || world.stats.resource_counts[ResourceKind::Ore.idx()] >= 26 {
         return false;
     }
     let pos = world.agent(agent_id).unwrap().pos;
@@ -2325,7 +2802,8 @@ fn assign_haul_to_storage(world: &mut World, agent_id: u32) -> bool {
         return false;
     }
 
-    let mut loose: Vec<(u32, ResourceKind, Pos, i32)> = world
+    // Prioritize decaying Crafted crates (especially outdoors!) so players don't lose resources
+    let mut loose: Vec<(u8, u32, ResourceKind, Pos, i32)> = world
         .items
         .iter()
         .filter(|it| {
@@ -2356,11 +2834,20 @@ fn assign_haul_to_storage(world: &mut World, agent_id: u32) -> bool {
                 !in_storage
             }
         })
-        .map(|it| (it.id, it.kind, it.pos, it.pos.manhattan(pos)))
+        .map(|it| {
+            let prio = if !it.is_primary && !world.tile_at(it.pos).is_interior {
+                0
+            } else if !it.is_primary {
+                1
+            } else {
+                2
+            };
+            (prio, it.id, it.kind, it.pos, it.pos.manhattan(pos))
+        })
         .collect();
-    loose.sort_by_key(|(_, _, _, d)| *d);
+    loose.sort_by_key(|&(prio, _, _, _, d)| (prio, d));
 
-    for (iid, kind, ipos, _) in loose.into_iter().take(10) {
+    for (_, iid, kind, ipos, _) in loose.into_iter().take(10) {
         let dest_pool = if kind == ResourceKind::Gun && !armory_tiles.is_empty() {
             &armory_tiles
         } else if kind == ResourceKind::Meal && !canteen_tiles.is_empty() {
@@ -2403,18 +2890,18 @@ fn assign_haul_to_storage(world: &mut World, agent_id: u32) -> bool {
 fn under_production_cap(world: &World, kind: ComponentKind) -> bool {
     let counts = &world.stats.resource_counts;
     match kind {
-        ComponentKind::MealMaker => counts[ResourceKind::Meal.idx()] < 28,
-        ComponentKind::VegPad => counts[ResourceKind::Vegetables.idx()] < 22,
-        ComponentKind::StarchPad => counts[ResourceKind::Starch.idx()] < 20,
-        ComponentKind::MedicinalPad => counts[ResourceKind::MedicinalPlant.idx()] < 14,
-        ComponentKind::TissueSynthesizer => counts[ResourceKind::LabMeat.idx()] < 18,
-        ComponentKind::MedicalBench => counts[ResourceKind::MedicalSupplies.idx()] < 14,
-        ComponentKind::MetalProcessor => counts[ResourceKind::Metal.idx()] < 36,
-        ComponentKind::BioplasticProcessor => counts[ResourceKind::Bioplastic.idx()] < 36,
-        ComponentKind::SparesWorkshop => counts[ResourceKind::Spares.idx()] < 16,
-        ComponentKind::SemiconductorFoundry => counts[ResourceKind::Semiconductors.idx()] < 16,
-        ComponentKind::WeaponsWorkshop => counts[ResourceKind::Gun.idx()] < 8,
-        ComponentKind::BotWorkbench => world.stats.bot_count < 16,
+        ComponentKind::MealMaker => counts[ResourceKind::Meal.idx()] < 32,
+        ComponentKind::VegPad => counts[ResourceKind::Vegetables.idx()] < 24,
+        ComponentKind::StarchPad => counts[ResourceKind::Starch.idx()] < 22,
+        ComponentKind::MedicinalPad => counts[ResourceKind::MedicinalPlant.idx()] < 16,
+        ComponentKind::TissueSynthesizer => counts[ResourceKind::LabMeat.idx()] < 20,
+        ComponentKind::MedicalBench => counts[ResourceKind::MedicalSupplies.idx()] < 16,
+        ComponentKind::MetalProcessor => counts[ResourceKind::Metal.idx()] < 42,
+        ComponentKind::BioplasticProcessor => counts[ResourceKind::Bioplastic.idx()] < 42,
+        ComponentKind::SparesWorkshop => counts[ResourceKind::Spares.idx()] < 18,
+        ComponentKind::SemiconductorFoundry => counts[ResourceKind::Semiconductors.idx()] < 18,
+        ComponentKind::WeaponsWorkshop => counts[ResourceKind::Gun.idx()] < 10,
+        ComponentKind::BotWorkbench => world.stats.bot_count < 20,
         _ => true,
     }
 }
@@ -2542,6 +3029,13 @@ fn find_reachable_free_item(
     None
 }
 
+// ============================================================================
+// Anti-Wall-In & Anti-Trapping Construction Positioning System
+// ============================================================================
+
+/// Returns perimeter approach tiles for building/delivering/repairing a structure.
+/// For blueprints (`!b.built`), actively simulates the completed footprint to FILTER OUT
+/// any tile inside a dead-end pocket so builders and haulers NEVER wall themselves in!
 fn approach_tiles_for_building(world: &World, b: &Building) -> Vec<Pos> {
     let (bw, bh) = b.size();
     let mut ring = Vec::new();
@@ -2557,9 +3051,35 @@ fn approach_tiles_for_building(world: &World, b: &Building) -> Vec<Pos> {
             }
         }
     }
+
+    if !b.built && !ring.is_empty() && b.kind != BuildingKind::PowerCable {
+        let mut safe_tiles = Vec::new();
+        let mut scored: Vec<(usize, Pos)> = Vec::with_capacity(ring.len());
+        for &p in &ring {
+            let (is_safe, area) = check_escape_without_building(world, p, Some(b));
+            if is_safe {
+                safe_tiles.push(p);
+            }
+            scored.push((area, p));
+        }
+        if !safe_tiles.is_empty() {
+            return safe_tiles;
+        }
+        // Extreme fallback: pick tiles with the largest connected open area
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let best_area = scored[0].0;
+        return scored
+            .into_iter()
+            .filter(|&(a, _)| a * 2 >= best_area)
+            .map(|(_, p)| p)
+            .collect();
+    }
+
     if !ring.is_empty() {
         return ring;
     }
+
+    // Fallback for PowerCables or completely boxed-in tiles
     if !b.built {
         for p in b.all_tiles() {
             if world.in_bounds(p) && world.tile_at(p).walkable {
@@ -2568,6 +3088,120 @@ fn approach_tiles_for_building(world: &World, b: &Building) -> Vec<Pos> {
         }
     }
     ring
+}
+
+/// Tests whether standing at `start` (optionally pretending blueprint `blocked_bp` is solid)
+/// still has guaranteed egress to either an Airlock or open world (>= 45 reachable tiles).
+fn check_escape_without_building(
+    world: &World,
+    start: Pos,
+    blocked_bp: Option<&Building>,
+) -> (bool, usize) {
+    if !world.in_bounds(start) || !world.tile_at(start).walkable {
+        return (false, 0);
+    }
+    if let Some(bp) = blocked_bp {
+        if bp.contains(start) {
+            return (false, 0);
+        }
+    }
+
+    let mut vis: HashSet<Pos> = HashSet::with_capacity(64);
+    let mut q: VecDeque<Pos> = VecDeque::with_capacity(64);
+    vis.insert(start);
+    q.push_back(start);
+
+    while let Some(cur) = q.pop_front() {
+        let ct = world.tile_at(cur);
+        if ct.is_airlock {
+            return (true, vis.len());
+        }
+        if vis.len() >= 45 {
+            return (true, vis.len());
+        }
+        for nb in cur.neighbors4() {
+            if vis.contains(&nb) || !world.in_bounds(nb) {
+                continue;
+            }
+            if let Some(bp) = blocked_bp {
+                if bp.contains(nb) {
+                    continue;
+                }
+            }
+            if can_step(world, cur, nb, true) {
+                vis.insert(nb);
+                q.push_back(nb);
+            }
+        }
+    }
+
+    (false, vis.len())
+}
+
+/// Safety net invoked the instant any building completes construction:
+/// rescues any unit standing on a newly solid tile OR sealed into a newly created dead-end pocket
+/// or isolated room, relocating them cleanly to the nearest safe connected tile.
+fn rescue_enclosed_agents(world: &mut World, building_id: u32) {
+    sim::eject_trapped_agents(world);
+
+    let Some(center) = world.building(building_id).map(|b| b.center_pos()) else {
+        return;
+    };
+
+    let trapped: Vec<(u32, Pos, bool)> = world
+        .agents
+        .iter()
+        .filter(|a| a.pos.manhattan(center) <= 18)
+        .filter(|a| !check_escape_without_building(world, a.pos, None).0)
+        .map(|a| (a.id, a.pos, world.tile_at(a.pos).is_interior))
+        .collect();
+
+    for (aid, from, prefer_interior) in trapped {
+        if let Some(safe_dest) = find_nearest_escaped_tile(world, from, prefer_interior) {
+            let carried = world.agent(aid).and_then(|a| a.carrying);
+            if let Some(a) = world.agent_mut(aid) {
+                a.pos = safe_dest;
+                a.render_x = safe_dest.x as f32;
+                a.render_y = safe_dest.y as f32;
+                a.path.clear();
+            }
+            if let Some(iid) = carried {
+                if let Some(it) = world.item_mut(iid) {
+                    it.pos = safe_dest;
+                }
+            }
+        }
+    }
+}
+
+fn find_nearest_escaped_tile(world: &World, near: Pos, prefer_interior: bool) -> Option<Pos> {
+    for pass in 0..2 {
+        let require_int = pass == 0 && prefer_interior;
+        for radius in 1i32..=14 {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs() != radius && dy.abs() != radius {
+                        continue;
+                    }
+                    let p = Pos::new(near.x + dx, near.y + dy);
+                    if !world.in_bounds(p) {
+                        continue;
+                    }
+                    let t = world.tile_at(p);
+                    if !t.walkable || (require_int && !t.is_interior) {
+                        continue;
+                    }
+                    if check_escape_without_building(world, p, None).0 {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        if !prefer_interior {
+            break;
+        }
+    }
+    None
 }
 
 fn walkable_adjacent_or_self(world: &World, center: Pos) -> Vec<Pos> {
@@ -2666,6 +3300,7 @@ fn follow_path_to(world: &mut World, agent_id: u32, goals: &[Pos], dt: f32) -> b
     if goals.is_empty() {
         return false;
     }
+    let sec_boost = world.stats.security_manned;
     let (pos, speed, need_repath, carrying, hostile, my_prio) = {
         let a = world.agent(agent_id).unwrap();
         let goal_match = a
@@ -2674,11 +3309,14 @@ fn follow_path_to(world: &mut World, agent_id: u32, goals: &[Pos], dt: f32) -> b
             .map(|last| goals.contains(last))
             .unwrap_or(false);
         let limping = a.kind.is_bot() && a.integrity <= 20.0;
-        let spd = if limping {
+        let mut spd = if limping {
             a.move_speed() * 0.55
         } else {
             a.move_speed()
         };
+        if sec_boost && matches!(a.task, AgentTask::FightIntruder { .. }) {
+            spd *= 1.25;
+        }
         (
             a.pos,
             spd,
@@ -2704,10 +3342,7 @@ fn follow_path_to(world: &mut World, agent_id: u32, goals: &[Pos], dt: f32) -> b
 
     let peek_next = world.agent(agent_id).and_then(|a| a.path.first().copied());
 
-    // Disaster Airlock Priority Queue:
-    // When entering an Airlock from outdoors during an imminent/active disaster,
-    // only 1 agent cycles through the airlock tile at a time, and lower-priority units
-    // (robots, or lower-ranked roles) yield so Medics & Humans always cut ahead in line!
+    // Disaster Airlock Priority Queue: Medics -> Humans -> Bots -> Carrier Bots last
     if !hostile && world.disaster_imminent() {
         if let Some(next_pos) = peek_next {
             let cur_tile = world.tile_at(pos);
@@ -2792,13 +3427,11 @@ fn can_step(world: &World, from: Pos, to: Pos, allow_disaster_exit: bool) -> boo
     if !tt.walkable {
         return false;
     }
-    // Enforce airlocks between pressurized interior tiles and the open planetary surface
     let from_ext = !ft.is_interior && !ft.is_airlock;
     let to_ext = !tt.is_interior && !tt.is_airlock;
     if (ft.is_interior && to_ext) || (from_ext && tt.is_interior) {
         return false;
     }
-    // During an imminent/active disaster, lock airlocks against outgoing non-hostile exits
     if !allow_disaster_exit && world.disaster_imminent() && ft.is_airlock && to_ext {
         return false;
     }

@@ -1,4 +1,7 @@
 backup/
 savegames/
 target/
+.gitignore
+Cargo.lock
+asciiBase_save*.*
 

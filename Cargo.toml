@@ -1,6 +1,6 @@
 [package]
 name = "asciiBase"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
 resolver = "3"
@@ -26,7 +26,6 @@ opt-level = 1
 debug = 0
 
 # 2) Super-optimized Linux build (paired with `-C target-cpu=native` in .cargo/config.toml)
-# Uses ThinLTO + standard unwind + unstripped symbol table to avoid AV false positives with full speed.
 [profile.linux-max]
 inherits = "release"
 opt-level = 3

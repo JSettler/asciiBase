@@ -4,6 +4,7 @@ use std::f32::consts::TAU;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GameConfig, MapSizePreset, PlanetPreset, RecruitmentPolicy};
+use crate::sound::Sfx;
 
 pub const CHUNK_SIZE: i32 = 16;
 pub const LINK_RADIUS: f32 = 11.0;
@@ -11,6 +12,8 @@ pub const BASE_TILE_PX: f32 = 20.0;
 pub const MIN_ZOOM: f32 = 0.50;
 pub const MAX_ZOOM: f32 = 2.60;
 pub const DAY_LENGTH_SECS: f32 = 120.0;
+pub const PRIMARY_CRATE_DURABILITY: f32 = 14_400.0;
+pub const CRAFTED_CRATE_DURABILITY: f32 = 220.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Color {
@@ -192,10 +195,27 @@ pub enum ResourceKind {
     Spares = 9,
     Semiconductors = 10,
     Gun = 11,
+    Credit = 12,
 }
 
 impl ResourceKind {
-    pub const ALL: [ResourceKind; 12] = [
+    pub const ALL: [ResourceKind; 13] = [
+        ResourceKind::Metal,
+        ResourceKind::Bioplastic,
+        ResourceKind::Ore,
+        ResourceKind::Starch,
+        ResourceKind::Vegetables,
+        ResourceKind::LabMeat,
+        ResourceKind::Meal,
+        ResourceKind::MedicinalPlant,
+        ResourceKind::MedicalSupplies,
+        ResourceKind::Spares,
+        ResourceKind::Semiconductors,
+        ResourceKind::Gun,
+        ResourceKind::Credit,
+    ];
+
+    pub const TRADEABLE: [ResourceKind; 12] = [
         ResourceKind::Metal,
         ResourceKind::Bioplastic,
         ResourceKind::Ore,
@@ -228,6 +248,7 @@ impl ResourceKind {
             ResourceKind::Spares => "Spare Parts",
             ResourceKind::Semiconductors => "Semiconductors",
             ResourceKind::Gun => "Laser Pistol",
+            ResourceKind::Credit => "GalCred (¢1)",
         }
     }
 
@@ -245,6 +266,7 @@ impl ResourceKind {
             ResourceKind::Spares => "Spr",
             ResourceKind::Semiconductors => "Semi",
             ResourceKind::Gun => "Gun",
+            ResourceKind::Credit => "GC",
         }
     }
 
@@ -258,10 +280,29 @@ impl ResourceKind {
             ResourceKind::LabMeat => "Cultured protein. Processed into nutritious Meals.",
             ResourceKind::Meal => "Ready-to-eat colonist ration.",
             ResourceKind::MedicinalPlant => "Medicinal flora. Crafted into Medical Supplies in a Lab.",
-            ResourceKind::MedicalSupplies => "Used by Medics in Sick Bay to heal injured colonists.",
-            ResourceKind::Spares => "Used by Engineers to repair worn-down structures.",
+            ResourceKind::MedicalSupplies => "Used by Medics in Sick Bay to heal & cure Space Plague.",
+            ResourceKind::Spares => "Used by Engineers to repair worn-down structures & distress ships.",
             ResourceKind::Semiconductors => "High-tech electronics for Bots, Lasers, and Telescopes.",
             ResourceKind::Gun => "Stored in an Armory. Guards equip Guns to stop armed intruders.",
+            ResourceKind::Credit => "Physical ¢1 GalCred chip. Barter with Traders for cargo & Patents.",
+        }
+    }
+
+    pub fn base_value(self) -> u16 {
+        match self {
+            ResourceKind::Ore => 3,
+            ResourceKind::Starch => 3,
+            ResourceKind::Vegetables => 4,
+            ResourceKind::LabMeat => 5,
+            ResourceKind::MedicinalPlant => 5,
+            ResourceKind::Meal => 6,
+            ResourceKind::Metal => 7,
+            ResourceKind::Bioplastic => 7,
+            ResourceKind::MedicalSupplies => 12,
+            ResourceKind::Spares => 14,
+            ResourceKind::Semiconductors => 18,
+            ResourceKind::Gun => 22,
+            ResourceKind::Credit => 1,
         }
     }
 
@@ -279,6 +320,7 @@ impl ResourceKind {
             ResourceKind::Spares => '☼',
             ResourceKind::Semiconductors => '◈',
             ResourceKind::Gun => '⌐',
+            ResourceKind::Credit => '¢',
         }
     }
 
@@ -296,6 +338,7 @@ impl ResourceKind {
             ResourceKind::Spares => Color::rgb(242, 178, 72),
             ResourceKind::Semiconductors => Color::rgb(112, 174, 255),
             ResourceKind::Gun => Color::rgb(244, 152, 92),
+            ResourceKind::Credit => Color::rgb(248, 216, 82),
         }
     }
 }
@@ -307,6 +350,146 @@ pub struct ItemEntity {
     pub pos: Pos,
     pub reserved_by: Option<u32>,
     pub carried_by: Option<u32>,
+    pub is_primary: bool,
+    pub durability: f32,
+    pub max_durability: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BuildingTier {
+    Small,
+    Medium,
+    Large,
+    Huge,
+}
+
+impl BuildingTier {
+    pub const ALL: [BuildingTier; 4] = [
+        BuildingTier::Small,
+        BuildingTier::Medium,
+        BuildingTier::Large,
+        BuildingTier::Huge,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildingTier::Small => "Small",
+            BuildingTier::Medium => "Medium",
+            BuildingTier::Large => "Large",
+            BuildingTier::Huge => "Huge",
+        }
+    }
+
+    pub fn short_code(self) -> &'static str {
+        match self {
+            BuildingTier::Small => "S",
+            BuildingTier::Medium => "M",
+            BuildingTier::Large => "L",
+            BuildingTier::Huge => "H",
+        }
+    }
+
+    pub fn size_bonus(self) -> i32 {
+        match self {
+            BuildingTier::Small => 0,
+            BuildingTier::Medium => 1,
+            BuildingTier::Large => 2,
+            BuildingTier::Huge => 3,
+        }
+    }
+
+    pub fn output_mult(self) -> f32 {
+        match self {
+            BuildingTier::Small => 1.0,
+            BuildingTier::Medium => 1.85,
+            BuildingTier::Large => 3.10,
+            BuildingTier::Huge => 4.80,
+        }
+    }
+
+    pub fn upkeep_mult(self) -> f32 {
+        match self {
+            BuildingTier::Small => 1.0,
+            BuildingTier::Medium => 1.55,
+            BuildingTier::Large => 2.35,
+            BuildingTier::Huge => 3.30,
+        }
+    }
+
+    pub fn cost_mult(self) -> f32 {
+        match self {
+            BuildingTier::Small => 1.0,
+            BuildingTier::Medium => 1.75,
+            BuildingTier::Large => 2.75,
+            BuildingTier::Huge => 4.00,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PatentKind {
+    MediumPower,
+    LargePower,
+    HugePower,
+    MediumLifeSupport,
+    LargeLifeSupport,
+    HugeLifeSupport,
+    MediumDomes,
+    LargeDomes,
+    HugeDomes,
+}
+
+impl PatentKind {
+    pub const ALL: [PatentKind; 9] = [
+        PatentKind::MediumPower,
+        PatentKind::LargePower,
+        PatentKind::HugePower,
+        PatentKind::MediumLifeSupport,
+        PatentKind::LargeLifeSupport,
+        PatentKind::HugeLifeSupport,
+        PatentKind::MediumDomes,
+        PatentKind::LargeDomes,
+        PatentKind::HugeDomes,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PatentKind::MediumPower => "Medium Power Patent",
+            PatentKind::LargePower => "Large Power Patent",
+            PatentKind::HugePower => "Huge Power Patent",
+            PatentKind::MediumLifeSupport => "Medium Life-Support Patent",
+            PatentKind::LargeLifeSupport => "Large Life-Support Patent",
+            PatentKind::HugeLifeSupport => "Huge Life-Support Patent",
+            PatentKind::MediumDomes => "Medium Domes Patent",
+            PatentKind::LargeDomes => "Large Domes Patent",
+            PatentKind::HugeDomes => "Huge Domes Patent",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            PatentKind::MediumPower => "Unlocks Medium Solar Panels, Wind Turbines & Power Collectors.",
+            PatentKind::LargePower => "Unlocks Large Solar Panels, Wind Turbines & Power Collectors.",
+            PatentKind::HugePower => "Unlocks Huge Giga Solar Arrays, Goliath Turbines & Mega Batteries.",
+            PatentKind::MediumLifeSupport => "Unlocks Medium Water Extractors, O2 Generators, Storage & Bio-Domes.",
+            PatentKind::LargeLifeSupport => "Unlocks Large Water Extractors, O2 Generators, Storage & Bio-Domes.",
+            PatentKind::HugeLifeSupport => "Unlocks Huge Water Extractors, O2 Generators, Storage & Farm Domes.",
+            PatentKind::MediumDomes => "Unlocks Medium Canteens, Dorms, Factories, Labs, Sick Bays & Control Centers.",
+            PatentKind::LargeDomes => "Unlocks Large Canteens, Dorms, Factories, Labs, Sick Bays & Control Centers.",
+            PatentKind::HugeDomes => "Unlocks Huge Canteens, Dorms, Factories, Labs, Sick Bays & Control Centers.",
+        }
+    }
+
+    pub fn base_price(self) -> u16 {
+        match self {
+            PatentKind::MediumPower | PatentKind::MediumLifeSupport => 35,
+            PatentKind::MediumDomes => 40,
+            PatentKind::LargePower | PatentKind::LargeLifeSupport => 75,
+            PatentKind::LargeDomes => 85,
+            PatentKind::HugePower | PatentKind::HugeLifeSupport => 140,
+            PatentKind::HugeDomes => 155,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +521,7 @@ impl BuildCategory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuildingKind {
     // Exterior
+    PowerCable,
     SolarPanel,
     WindTurbine,
     LightningRod,
@@ -345,9 +529,10 @@ pub enum BuildingKind {
     PowerCollector,
     Mine,
     LandingPad,
+    LargeLandingPad,
     Telescope,
     Laser,
-    // Special starter lander (not buildable from bar, salvageable for resources)
+    // Starter Lander (non-buildable)
     ColonyShip,
     // Core structures
     Airlock,
@@ -369,7 +554,8 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
-    pub const BUILDABLE: [BuildingKind; 23] = [
+    pub const BUILDABLE: [BuildingKind; 25] = [
+        BuildingKind::PowerCable,
         BuildingKind::SolarPanel,
         BuildingKind::WindTurbine,
         BuildingKind::LightningRod,
@@ -377,6 +563,7 @@ impl BuildingKind {
         BuildingKind::PowerCollector,
         BuildingKind::Mine,
         BuildingKind::LandingPad,
+        BuildingKind::LargeLandingPad,
         BuildingKind::Telescope,
         BuildingKind::Laser,
         BuildingKind::Airlock,
@@ -397,13 +584,15 @@ impl BuildingKind {
 
     pub fn category(self) -> BuildCategory {
         match self {
-            BuildingKind::SolarPanel
+            BuildingKind::PowerCable
+            | BuildingKind::SolarPanel
             | BuildingKind::WindTurbine
             | BuildingKind::LightningRod
             | BuildingKind::WaterExtractor
             | BuildingKind::PowerCollector
             | BuildingKind::Mine
             | BuildingKind::LandingPad
+            | BuildingKind::LargeLandingPad
             | BuildingKind::Telescope
             | BuildingKind::Laser
             | BuildingKind::ColonyShip => BuildCategory::Exterior,
@@ -427,15 +616,64 @@ impl BuildingKind {
         }
     }
 
+    pub fn is_scalable(self) -> bool {
+        !matches!(
+            self,
+            BuildingKind::PowerCable
+                | BuildingKind::Airlock
+                | BuildingKind::Corridor
+                | BuildingKind::Mine
+                | BuildingKind::LandingPad
+                | BuildingKind::LargeLandingPad
+                | BuildingKind::LightningRod
+                | BuildingKind::Telescope
+                | BuildingKind::Laser
+                | BuildingKind::ColonyShip
+        )
+    }
+
+    pub fn required_patent(self, tier: BuildingTier) -> Option<PatentKind> {
+        if tier == BuildingTier::Small || !self.is_scalable() {
+            return None;
+        }
+        match self {
+            BuildingKind::SolarPanel
+            | BuildingKind::WindTurbine
+            | BuildingKind::PowerCollector => Some(match tier {
+                BuildingTier::Medium => PatentKind::MediumPower,
+                BuildingTier::Large => PatentKind::LargePower,
+                BuildingTier::Huge => PatentKind::HugePower,
+                BuildingTier::Small => unreachable!(),
+            }),
+            BuildingKind::WaterExtractor
+            | BuildingKind::OxygenGenerator
+            | BuildingKind::Storage
+            | BuildingKind::BioDome => Some(match tier {
+                BuildingTier::Medium => PatentKind::MediumLifeSupport,
+                BuildingTier::Large => PatentKind::LargeLifeSupport,
+                BuildingTier::Huge => PatentKind::HugeLifeSupport,
+                BuildingTier::Small => unreachable!(),
+            }),
+            _ => Some(match tier {
+                BuildingTier::Medium => PatentKind::MediumDomes,
+                BuildingTier::Large => PatentKind::LargeDomes,
+                BuildingTier::Huge => PatentKind::HugeDomes,
+                BuildingTier::Small => unreachable!(),
+            }),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
+            BuildingKind::PowerCable => "Connector Cable",
             BuildingKind::SolarPanel => "Solar Panel",
             BuildingKind::WindTurbine => "Wind Turbine",
             BuildingKind::LightningRod => "Lightning Rod",
             BuildingKind::WaterExtractor => "Water Extractor",
             BuildingKind::PowerCollector => "Power Collector",
             BuildingKind::Mine => "Ore Mine",
-            BuildingKind::LandingPad => "Landing Pad",
+            BuildingKind::LandingPad => "Small Landing Pad",
+            BuildingKind::LargeLandingPad => "Large Landing Pad",
             BuildingKind::Telescope => "Telescope",
             BuildingKind::Laser => "Anti-Meteor Laser",
             BuildingKind::ColonyShip => "Colony Lander",
@@ -456,15 +694,25 @@ impl BuildingKind {
         }
     }
 
+    pub fn tiered_name(self, tier: BuildingTier) -> String {
+        if self.is_scalable() && tier != BuildingTier::Small {
+            format!("{} {}", tier.name(), self.name())
+        } else {
+            self.name().to_string()
+        }
+    }
+
     pub fn short_name(self) -> &'static str {
         match self {
+            BuildingKind::PowerCable => "Cable",
             BuildingKind::SolarPanel => "Solar",
             BuildingKind::WindTurbine => "Wind",
             BuildingKind::LightningRod => "BoltRod",
             BuildingKind::WaterExtractor => "Water",
             BuildingKind::PowerCollector => "Battery",
             BuildingKind::Mine => "Mine",
-            BuildingKind::LandingPad => "Pad",
+            BuildingKind::LandingPad => "Pad(S)",
+            BuildingKind::LargeLandingPad => "Pad(L)",
             BuildingKind::Telescope => "Scope",
             BuildingKind::Laser => "Laser",
             BuildingKind::ColonyShip => "Lander",
@@ -487,40 +735,43 @@ impl BuildingKind {
 
     pub fn description(self) -> &'static str {
         match self {
-            BuildingKind::SolarPanel => "Generates up to +32 Power in daylight (drops 50-70% in dust storms & 0 at night).",
-            BuildingKind::WindTurbine => "Variable wind turbine (+18 base; surges dramatically during storms).",
+            BuildingKind::PowerCable => "External Power & Water conduit (required in Classic Mode; cannot build structures over cables).",
+            BuildingKind::SolarPanel => "Generates Power in daylight (drops 50-70% in dust storms & 0 at night/eclipse).",
+            BuildingKind::WindTurbine => "Variable wind turbine (surges dramatically during heavy storms).",
             BuildingKind::LightningRod => "Shields radius 14 from lightning & converts bolts into +140 stored Power.",
-            BuildingKind::WaterExtractor => "Extracts +16 Water from subsurface ice.",
-            BuildingKind::PowerCollector => "Stores up to 350 Power for nights, eclipses, and lightning capture.",
+            BuildingKind::WaterExtractor => "Extracts Water from subsurface ice.",
+            BuildingKind::PowerCollector => "Stores Power for nights, eclipses, and lightning capture.",
             BuildingKind::Mine => "Place over an Ore Vein. Workers & Bots extract Raw Ore.",
-            BuildingKind::LandingPad => "Small landing pad allowing new colonist shuttles (and rare intruders) to land.",
+            BuildingKind::LandingPad => "Small landing pad for colonist, tourist & small trader shuttles (needs powered Airlock).",
+            BuildingKind::LargeLandingPad => "Large pad for heavy Merchant Freighters, big Distress vessels & large colonist ships.",
             BuildingKind::Telescope => "Scans the sky for incoming meteors. Pair with a Telescope Console & Laser.",
-            BuildingKind::Laser => "Shoots down detected meteors before impact (draws power when active).",
-            BuildingKind::ColonyShip => "Pressurized emergency shelter from landing. Demolish later to salvage extra Metal & Bioplastic.",
+            BuildingKind::Laser => "Shoots down detected meteors before impact.",
+            BuildingKind::ColonyShip => "Pressurized landing shelter. Salvage later for durable Primary crates.",
             BuildingKind::Airlock => "Pressurized entry/exit. Enforces human priority over bots during disasters.",
             BuildingKind::Corridor => "1x1 pressurized tunnel linking domes and airlocks.",
-            BuildingKind::OxygenGenerator => "Pressurizes connected domes (+22 O2 capacity).",
-            BuildingKind::Storage => "Indoor warehouse where colonists haul surplus items.",
+            BuildingKind::OxygenGenerator => "Pressurizes connected domes with breathable Oxygen.",
+            BuildingKind::Storage => "Indoor warehouse halting decay on Crafted resource crates.",
             BuildingKind::ControlCenter => "Houses Security, Telescope & Radio Consoles plus an Armory.",
             BuildingKind::BioDome => "Grow Vegetables, Starch, and Medicinal Herbs inside.",
             BuildingKind::ProcessingPlant => "Houses Metal and Bioplastic processors.",
             BuildingKind::Factory => "Manufactures Spares, Semiconductors, and Laser Pistols.",
             BuildingKind::Lab => "Synthesizes Lab Meat and crafts Medical Supplies.",
             BuildingKind::RoboticsFacility => "Builds automated Bots (incl. Worker Bots) & Repair Pods.",
-            BuildingKind::Canteen => "Colonists eat Meals, drink Water, and socialize here.",
-            BuildingKind::Dormitory => "Provides Bunks for colonists to sleep and recover.",
-            BuildingKind::SickBay => "Medics treat injured or exhausted colonists here.",
-            BuildingKind::MultiDome => "Recreation dome boosting colonist morale.",
+            BuildingKind::Canteen => "Colonists & guests eat Meals, drink Water, and socialize here.",
+            BuildingKind::Dormitory => "Provides Bunks for colonists & distress guests to sleep.",
+            BuildingKind::SickBay => "Medics treat injuries & Space Plague infections here.",
+            BuildingKind::MultiDome => "Recreation dome boosting morale & aiding distress guests.",
         }
     }
 
-    pub fn size(self) -> (i32, i32) {
+    pub fn base_size(self) -> (i32, i32) {
         match self {
-            BuildingKind::Airlock | BuildingKind::Corridor => (1, 1),
+            BuildingKind::PowerCable | BuildingKind::Airlock | BuildingKind::Corridor => (1, 1),
             BuildingKind::WindTurbine
             | BuildingKind::PowerCollector
             | BuildingKind::LightningRod => (2, 2),
             BuildingKind::LandingPad => (4, 4),
+            BuildingKind::LargeLandingPad => (6, 6),
             BuildingKind::SolarPanel
             | BuildingKind::WaterExtractor
             | BuildingKind::Mine
@@ -529,6 +780,16 @@ impl BuildingKind {
             | BuildingKind::ColonyShip
             | BuildingKind::OxygenGenerator => (3, 3),
             _ => (5, 5),
+        }
+    }
+
+    pub fn tiered_size(self, tier: BuildingTier) -> (i32, i32) {
+        let (bw, bh) = self.base_size();
+        if self.is_scalable() {
+            let add = tier.size_bonus();
+            (bw + add, bh + add)
+        } else {
+            (bw, bh)
         }
     }
 
@@ -543,13 +804,15 @@ impl BuildingKind {
     pub fn is_exterior(self) -> bool {
         matches!(
             self,
-            BuildingKind::SolarPanel
+            BuildingKind::PowerCable
+                | BuildingKind::SolarPanel
                 | BuildingKind::WindTurbine
                 | BuildingKind::LightningRod
                 | BuildingKind::WaterExtractor
                 | BuildingKind::PowerCollector
                 | BuildingKind::Mine
                 | BuildingKind::LandingPad
+                | BuildingKind::LargeLandingPad
                 | BuildingKind::Telescope
                 | BuildingKind::Laser
                 | BuildingKind::ColonyShip
@@ -574,55 +837,100 @@ impl BuildingKind {
         )
     }
 
-    pub fn cost(self) -> &'static [(ResourceKind, u8)] {
-        match self {
-            BuildingKind::Corridor => &[(ResourceKind::Metal, 1)],
-            BuildingKind::Airlock => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)],
-            BuildingKind::SolarPanel => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)],
-            BuildingKind::WindTurbine => &[(ResourceKind::Metal, 2)],
-            BuildingKind::LightningRod => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
-            BuildingKind::WaterExtractor => &[(ResourceKind::Metal, 2)],
-            BuildingKind::PowerCollector => {
-                &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)]
+    pub fn base_cost(self, classic: bool) -> &'static [(ResourceKind, u8)] {
+        if classic {
+            // Authentic PB1-inspired heavier construction costs
+            match self {
+                BuildingKind::PowerCable => &[(ResourceKind::Metal, 1)],
+                BuildingKind::Corridor => &[(ResourceKind::Metal, 1)],
+                BuildingKind::Airlock => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::SolarPanel => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::WindTurbine => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::LightningRod => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::WaterExtractor => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::PowerCollector => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Mine => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::LandingPad => &[(ResourceKind::Metal, 4), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::LargeLandingPad => &[(ResourceKind::Metal, 7), (ResourceKind::Bioplastic, 3)],
+                BuildingKind::Telescope => &[
+                    (ResourceKind::Metal, 3),
+                    (ResourceKind::Bioplastic, 2),
+                    (ResourceKind::Semiconductors, 1),
+                ],
+                BuildingKind::Laser => &[
+                    (ResourceKind::Metal, 3),
+                    (ResourceKind::Bioplastic, 2),
+                    (ResourceKind::Semiconductors, 2),
+                ],
+                BuildingKind::ColonyShip => &[(ResourceKind::Metal, 5), (ResourceKind::Bioplastic, 5)],
+                BuildingKind::OxygenGenerator => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Storage => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::ControlCenter => &[(ResourceKind::Metal, 4), (ResourceKind::Bioplastic, 3)],
+                BuildingKind::BioDome => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 4)],
+                BuildingKind::ProcessingPlant => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Factory => &[(ResourceKind::Metal, 4), (ResourceKind::Bioplastic, 3)],
+                BuildingKind::Lab => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 3)],
+                BuildingKind::RoboticsFacility => &[(ResourceKind::Metal, 4), (ResourceKind::Bioplastic, 4)],
+                BuildingKind::Canteen => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 3)],
+                BuildingKind::Dormitory => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::SickBay => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 3)],
+                BuildingKind::MultiDome => &[(ResourceKind::Metal, 3), (ResourceKind::Bioplastic, 4)],
             }
-            BuildingKind::Mine => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
-            BuildingKind::LandingPad => &[(ResourceKind::Metal, 3)],
-            BuildingKind::Telescope => &[
-                (ResourceKind::Metal, 2),
-                (ResourceKind::Bioplastic, 1),
-                (ResourceKind::Semiconductors, 1),
-            ],
-            BuildingKind::Laser => &[
-                (ResourceKind::Metal, 2),
-                (ResourceKind::Bioplastic, 1),
-                (ResourceKind::Semiconductors, 1),
-            ],
-            BuildingKind::ColonyShip => &[(ResourceKind::Metal, 4), (ResourceKind::Bioplastic, 4)],
-            BuildingKind::OxygenGenerator => {
-                &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)]
+        } else {
+            // Streamlined Standard mode costs
+            match self {
+                BuildingKind::PowerCable => &[(ResourceKind::Metal, 1)],
+                BuildingKind::Corridor => &[(ResourceKind::Metal, 1)],
+                BuildingKind::Airlock => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::SolarPanel => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::WindTurbine => &[(ResourceKind::Metal, 2)],
+                BuildingKind::LightningRod => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::WaterExtractor => &[(ResourceKind::Metal, 2)],
+                BuildingKind::PowerCollector => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::Mine => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::LandingPad => &[(ResourceKind::Metal, 3)],
+                BuildingKind::LargeLandingPad => &[(ResourceKind::Metal, 5), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Telescope => &[
+                    (ResourceKind::Metal, 2),
+                    (ResourceKind::Bioplastic, 1),
+                    (ResourceKind::Semiconductors, 1),
+                ],
+                BuildingKind::Laser => &[
+                    (ResourceKind::Metal, 2),
+                    (ResourceKind::Bioplastic, 1),
+                    (ResourceKind::Semiconductors, 1),
+                ],
+                BuildingKind::ColonyShip => &[(ResourceKind::Metal, 4), (ResourceKind::Bioplastic, 4)],
+                BuildingKind::OxygenGenerator => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::Storage => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::ControlCenter => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::BioDome => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::ProcessingPlant => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::Factory => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Lab => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::RoboticsFacility => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Canteen => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::Dormitory => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
+                BuildingKind::SickBay => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
+                BuildingKind::MultiDome => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
             }
-            BuildingKind::Storage => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
-            BuildingKind::ControlCenter => {
-                &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)]
-            }
-            BuildingKind::BioDome => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
-            BuildingKind::ProcessingPlant => {
-                &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)]
-            }
-            BuildingKind::Factory => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)],
-            BuildingKind::Lab => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
-            BuildingKind::RoboticsFacility => {
-                &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 2)]
-            }
-            BuildingKind::Canteen => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
-            BuildingKind::Dormitory => &[(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)],
-            BuildingKind::SickBay => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
-            BuildingKind::MultiDome => &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 2)],
         }
     }
 
-    pub fn build_work(self) -> f32 {
-        match self {
+    pub fn cost_for(self, tier: BuildingTier, classic: bool) -> Vec<(ResourceKind, u8)> {
+        let base = self.base_cost(classic);
+        if !self.is_scalable() || tier == BuildingTier::Small {
+            return base.to_vec();
+        }
+        let mult = tier.cost_mult();
+        base.iter()
+            .map(|&(k, qty)| (k, ((qty as f32 * mult).ceil() as u8).max(qty)))
+            .collect()
+    }
+
+    pub fn build_work_for(self, tier: BuildingTier) -> f32 {
+        let base = match self {
+            BuildingKind::PowerCable => 1.2,
             BuildingKind::Corridor => 2.5,
             BuildingKind::Airlock => 4.0,
             BuildingKind::WindTurbine
@@ -632,14 +940,20 @@ impl BuildingKind {
             | BuildingKind::WaterExtractor
             | BuildingKind::Mine
             | BuildingKind::LandingPad => 6.0,
+            BuildingKind::LargeLandingPad => 9.5,
             BuildingKind::Telescope | BuildingKind::Laser | BuildingKind::OxygenGenerator => 6.5,
             _ => 8.0,
+        };
+        if self.is_scalable() {
+            base * (0.65 + 0.35 * tier.cost_mult())
+        } else {
+            base
         }
     }
 
-    /// Base power delta before environmental modifiers (SolarPanel & WindTurbine scale dynamically).
-    pub fn power_delta(self) -> f32 {
-        match self {
+    pub fn power_delta_for(self, tier: BuildingTier) -> f32 {
+        let base = match self {
+            BuildingKind::PowerCable => 0.0,
             BuildingKind::SolarPanel => 32.0,
             BuildingKind::WindTurbine => 18.0,
             BuildingKind::LightningRod => 0.0,
@@ -647,6 +961,7 @@ impl BuildingKind {
             BuildingKind::PowerCollector => 0.0,
             BuildingKind::Mine => -5.0,
             BuildingKind::LandingPad => -1.5,
+            BuildingKind::LargeLandingPad => -4.0,
             BuildingKind::Telescope => -4.0,
             BuildingKind::Laser => -7.0,
             BuildingKind::ColonyShip => 4.0,
@@ -664,11 +979,19 @@ impl BuildingKind {
             BuildingKind::Dormitory => -2.0,
             BuildingKind::SickBay => -3.0,
             BuildingKind::MultiDome => -3.0,
+        };
+        if !self.is_scalable() {
+            return base;
+        }
+        if base > 0.0 {
+            base * tier.output_mult()
+        } else {
+            base * tier.upkeep_mult()
         }
     }
 
-    pub fn water_delta(self) -> f32 {
-        match self {
+    pub fn water_delta_for(self, tier: BuildingTier) -> f32 {
+        let base = match self {
             BuildingKind::WaterExtractor => 16.0,
             BuildingKind::OxygenGenerator => -4.0,
             BuildingKind::BioDome => -3.0,
@@ -676,29 +999,42 @@ impl BuildingKind {
             BuildingKind::Lab => -1.5,
             BuildingKind::MultiDome => -1.0,
             _ => 0.0,
+        };
+        if !self.is_scalable() {
+            return base;
+        }
+        if base > 0.0 {
+            base * tier.output_mult()
+        } else {
+            base * tier.upkeep_mult()
         }
     }
 
-    pub fn oxygen_capacity(self) -> f32 {
+    pub fn oxygen_capacity_for(self, tier: BuildingTier) -> f32 {
         match self {
-            BuildingKind::OxygenGenerator => 22.0,
+            BuildingKind::OxygenGenerator => 22.0 * tier.output_mult(),
             BuildingKind::ColonyShip => 4.0,
             _ => 0.0,
         }
     }
 
-    pub fn oxygen_use(self) -> f32 {
-        match self {
+    pub fn oxygen_use_for(self, tier: BuildingTier) -> f32 {
+        let base = match self {
             BuildingKind::Corridor => 0.25,
             BuildingKind::OxygenGenerator | BuildingKind::ColonyShip => 0.0,
             k if k.is_interior() => 1.5,
             _ => 0.0,
+        };
+        if self.is_scalable() {
+            base * tier.upkeep_mult()
+        } else {
+            base
         }
     }
 
-    pub fn power_storage(self) -> f32 {
+    pub fn power_storage_for(self, tier: BuildingTier) -> f32 {
         match self {
-            BuildingKind::PowerCollector => 350.0,
+            BuildingKind::PowerCollector => 350.0 * tier.output_mult(),
             BuildingKind::ColonyShip => 80.0,
             _ => 0.0,
         }
@@ -706,6 +1042,7 @@ impl BuildingKind {
 
     pub fn icon_glyph(self) -> char {
         match self {
+            BuildingKind::PowerCable => '┼',
             BuildingKind::SolarPanel => '⊞',
             BuildingKind::WindTurbine => '☼',
             BuildingKind::LightningRod => '⚡',
@@ -713,6 +1050,7 @@ impl BuildingKind {
             BuildingKind::PowerCollector => '■',
             BuildingKind::Mine => '▲',
             BuildingKind::LandingPad => 'H',
+            BuildingKind::LargeLandingPad => '★',
             BuildingKind::Telescope => '◎',
             BuildingKind::Laser => '✦',
             BuildingKind::ColonyShip => '▲',
@@ -735,6 +1073,7 @@ impl BuildingKind {
 
     pub fn accent_color(self) -> Color {
         match self {
+            BuildingKind::PowerCable => Color::rgb(88, 212, 248),
             BuildingKind::SolarPanel => Color::rgb(96, 176, 255),
             BuildingKind::WindTurbine => Color::rgb(176, 224, 240),
             BuildingKind::LightningRod => Color::rgb(122, 232, 255),
@@ -742,6 +1081,7 @@ impl BuildingKind {
             BuildingKind::PowerCollector => Color::rgb(246, 206, 78),
             BuildingKind::Mine => Color::rgb(218, 148, 76),
             BuildingKind::LandingPad => Color::rgb(198, 210, 224),
+            BuildingKind::LargeLandingPad => Color::rgb(246, 216, 118),
             BuildingKind::Telescope => Color::rgb(138, 212, 248),
             BuildingKind::Laser => Color::rgb(206, 126, 255),
             BuildingKind::ColonyShip => Color::rgb(220, 232, 246),
@@ -817,6 +1157,7 @@ impl BuildingKind {
 pub struct Building {
     pub id: u32,
     pub kind: BuildingKind,
+    pub tier: BuildingTier,
     pub origin: Pos,
     pub built: bool,
     pub delivered: Vec<(ResourceKind, u8)>,
@@ -832,7 +1173,31 @@ pub struct Building {
 
 impl Building {
     pub fn size(&self) -> (i32, i32) {
-        self.kind.size()
+        self.kind.tiered_size(self.tier)
+    }
+
+    pub fn build_work(&self) -> f32 {
+        self.kind.build_work_for(self.tier)
+    }
+
+    pub fn power_delta(&self) -> f32 {
+        self.kind.power_delta_for(self.tier)
+    }
+
+    pub fn water_delta(&self) -> f32 {
+        self.kind.water_delta_for(self.tier)
+    }
+
+    pub fn oxygen_capacity(&self) -> f32 {
+        self.kind.oxygen_capacity_for(self.tier)
+    }
+
+    pub fn oxygen_use(&self) -> f32 {
+        self.kind.oxygen_use_for(self.tier)
+    }
+
+    pub fn power_storage(&self) -> f32 {
+        self.kind.power_storage_for(self.tier)
     }
 
     pub fn contains(&self, p: Pos) -> bool {
@@ -905,22 +1270,23 @@ impl Building {
             .collect()
     }
 
-    pub fn missing_materials(&self) -> Vec<(ResourceKind, u8)> {
-        missing_from_cost(self.kind.cost(), &self.delivered)
+    pub fn missing_materials(&self, classic: bool) -> Vec<(ResourceKind, u8)> {
+        let cost = self.kind.cost_for(self.tier, classic);
+        missing_from_cost(&cost, &self.delivered)
     }
 
-    pub fn all_materials_delivered(&self) -> bool {
-        self.missing_materials().is_empty()
+    pub fn all_materials_delivered(&self, classic: bool) -> bool {
+        self.missing_materials(classic).is_empty()
     }
 
     pub fn is_operational(&self) -> bool {
         if !self.built || !self.enabled || self.condition <= 5.0 {
             return false;
         }
-        if self.kind.power_delta() < 0.0 && !self.powered {
+        if self.power_delta() < 0.0 && !self.powered {
             return false;
         }
-        if self.kind.water_delta() < 0.0 && !self.watered {
+        if self.water_delta() < 0.0 && !self.watered {
             return false;
         }
         true
@@ -1032,9 +1398,9 @@ impl ComponentKind {
 
     pub fn description(self) -> &'static str {
         match self {
-            ComponentKind::SecurityConsole => "Manned by Guards. Detects disguised intruders immediately upon landing.",
+            ComponentKind::SecurityConsole => "Manned by Guards. Coordinates rapid Guard response the instant raiders open fire.",
             ComponentKind::TelescopeConsole => "Manned by Engineers/Workers. Links Telescopes to guide Anti-Meteor Lasers.",
-            ComponentKind::RadioConsole => "Manned Radio Station. Boosts visitor arrivals & gives longer storm warnings.",
+            ComponentKind::RadioConsole => "Manned Radio Station. Receives Distress Calls for ¢ rewards & gives longer storm warnings.",
             ComponentKind::Armory => "Stores Laser Pistols so Guards can quickly arm themselves.",
             ComponentKind::MealMaker => "Converts Vegetables or Lab Meat into Prepared Meals.",
             ComponentKind::WaterFountain => "Restores colonist hydration using colony water.",
@@ -1053,7 +1419,7 @@ impl ComponentKind {
             ComponentKind::WeaponsWorkshop => "Engineers manufacture Laser Pistols from Metal + Bioplastic.",
             ComponentKind::BotWorkbench => "Engineers assemble Bots (Worker, Carrier, Constructor, Driller).",
             ComponentKind::AutoRepairPod => "Automatically recharges and repairs Bots.",
-            ComponentKind::MedicalBed => "Injured or sick colonists rest here for Medic treatment.",
+            ComponentKind::MedicalBed => "Injured or infected colonists rest here for Medic treatment.",
             ComponentKind::MedicalCabinet => "Boosts Sick Bay healing efficiency.",
             ComponentKind::BarCounter => "Social hub restoring colonist morale.",
             ComponentKind::GymMachine => "Keeps colonists fit and boosts morale.",
@@ -1154,43 +1520,90 @@ impl ComponentKind {
         }
     }
 
-    pub fn cost(self) -> &'static [(ResourceKind, u8)] {
-        match self {
-            ComponentKind::Table
-            | ComponentKind::Planter
-            | ComponentKind::Bunk
-            | ComponentKind::VegPad
-            | ComponentKind::StarchPad
-            | ComponentKind::MedicinalPad => &[(ResourceKind::Bioplastic, 1)],
+    pub fn cost_for(self, classic: bool) -> Vec<(ResourceKind, u8)> {
+        if classic {
+            match self {
+                ComponentKind::Table
+                | ComponentKind::Planter
+                | ComponentKind::Bunk
+                | ComponentKind::VegPad
+                | ComponentKind::StarchPad
+                | ComponentKind::MedicinalPad => vec![(ResourceKind::Bioplastic, 1)],
 
-            ComponentKind::WaterFountain
-            | ComponentKind::VideoScreen
-            | ComponentKind::BarCounter
-            | ComponentKind::GymMachine
-            | ComponentKind::MedicalBed
-            | ComponentKind::MedicalCabinet
-            | ComponentKind::Armory => &[(ResourceKind::Metal, 1)],
+                ComponentKind::WaterFountain
+                | ComponentKind::VideoScreen
+                | ComponentKind::BarCounter
+                | ComponentKind::GymMachine
+                | ComponentKind::MedicalBed
+                | ComponentKind::MedicalCabinet
+                | ComponentKind::Armory => {
+                    vec![(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)]
+                }
 
-            ComponentKind::SecurityConsole
-            | ComponentKind::TelescopeConsole
-            | ComponentKind::RadioConsole
-            | ComponentKind::MealMaker
-            | ComponentKind::TissueSynthesizer
-            | ComponentKind::MedicalBench
-            | ComponentKind::MetalProcessor
-            | ComponentKind::BioplasticProcessor
-            | ComponentKind::SparesWorkshop
-            | ComponentKind::SemiconductorFoundry
-            | ComponentKind::WeaponsWorkshop
-            | ComponentKind::AutoRepairPod => {
-                &[(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)]
+                ComponentKind::SecurityConsole
+                | ComponentKind::TelescopeConsole
+                | ComponentKind::RadioConsole => vec![
+                    (ResourceKind::Metal, 1),
+                    (ResourceKind::Bioplastic, 1),
+                    (ResourceKind::Semiconductors, 1),
+                ],
+
+                ComponentKind::MealMaker
+                | ComponentKind::TissueSynthesizer
+                | ComponentKind::MedicalBench
+                | ComponentKind::MetalProcessor
+                | ComponentKind::BioplasticProcessor
+                | ComponentKind::SparesWorkshop
+                | ComponentKind::SemiconductorFoundry
+                | ComponentKind::WeaponsWorkshop
+                | ComponentKind::AutoRepairPod => {
+                    vec![(ResourceKind::Metal, 2), (ResourceKind::Bioplastic, 1)]
+                }
+
+                ComponentKind::BotWorkbench => vec![
+                    (ResourceKind::Metal, 2),
+                    (ResourceKind::Bioplastic, 2),
+                    (ResourceKind::Semiconductors, 1),
+                ],
             }
+        } else {
+            match self {
+                ComponentKind::Table
+                | ComponentKind::Planter
+                | ComponentKind::Bunk
+                | ComponentKind::VegPad
+                | ComponentKind::StarchPad
+                | ComponentKind::MedicinalPad => vec![(ResourceKind::Bioplastic, 1)],
 
-            ComponentKind::BotWorkbench => &[
-                (ResourceKind::Metal, 1),
-                (ResourceKind::Bioplastic, 1),
-                (ResourceKind::Semiconductors, 1),
-            ],
+                ComponentKind::WaterFountain
+                | ComponentKind::VideoScreen
+                | ComponentKind::BarCounter
+                | ComponentKind::GymMachine
+                | ComponentKind::MedicalBed
+                | ComponentKind::MedicalCabinet
+                | ComponentKind::Armory => vec![(ResourceKind::Metal, 1)],
+
+                ComponentKind::SecurityConsole
+                | ComponentKind::TelescopeConsole
+                | ComponentKind::RadioConsole
+                | ComponentKind::MealMaker
+                | ComponentKind::TissueSynthesizer
+                | ComponentKind::MedicalBench
+                | ComponentKind::MetalProcessor
+                | ComponentKind::BioplasticProcessor
+                | ComponentKind::SparesWorkshop
+                | ComponentKind::SemiconductorFoundry
+                | ComponentKind::WeaponsWorkshop
+                | ComponentKind::AutoRepairPod => {
+                    vec![(ResourceKind::Metal, 1), (ResourceKind::Bioplastic, 1)]
+                }
+
+                ComponentKind::BotWorkbench => vec![
+                    (ResourceKind::Metal, 1),
+                    (ResourceKind::Bioplastic, 1),
+                    (ResourceKind::Semiconductors, 1),
+                ],
+            }
         }
     }
 
@@ -1336,12 +1749,13 @@ pub struct Component {
 }
 
 impl Component {
-    pub fn missing_materials(&self) -> Vec<(ResourceKind, u8)> {
-        missing_from_cost(self.kind.cost(), &self.delivered)
+    pub fn missing_materials(&self, classic: bool) -> Vec<(ResourceKind, u8)> {
+        let cost = self.kind.cost_for(classic);
+        missing_from_cost(&cost, &self.delivered)
     }
 
-    pub fn all_materials_delivered(&self) -> bool {
-        self.missing_materials().is_empty()
+    pub fn all_materials_delivered(&self, classic: bool) -> bool {
+        self.missing_materials(classic).is_empty()
     }
 
     pub fn missing_recipe_inputs(&self) -> Vec<ResourceKind> {
@@ -1500,6 +1914,157 @@ impl AgentKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DistressAidKind {
+    Medical,
+    Food,
+    Water,
+    Repair,
+    Recreation,
+    Sleep,
+}
+
+impl DistressAidKind {
+    pub const ALL: [DistressAidKind; 6] = [
+        DistressAidKind::Medical,
+        DistressAidKind::Food,
+        DistressAidKind::Water,
+        DistressAidKind::Repair,
+        DistressAidKind::Recreation,
+        DistressAidKind::Sleep,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DistressAidKind::Medical => "Medical Treatment",
+            DistressAidKind::Food => "Food Rations",
+            DistressAidKind::Water => "Water Supply",
+            DistressAidKind::Repair => "Hull Repair",
+            DistressAidKind::Recreation => "Recreation Facility",
+            DistressAidKind::Sleep => "Sleep Quarters",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            DistressAidKind::Medical => "Med",
+            DistressAidKind::Food => "Food",
+            DistressAidKind::Water => "Water",
+            DistressAidKind::Repair => "Repair",
+            DistressAidKind::Recreation => "Rec",
+            DistressAidKind::Sleep => "Sleep",
+        }
+    }
+
+    pub fn payout(self) -> u16 {
+        match self {
+            DistressAidKind::Medical => 14,
+            DistressAidKind::Food => 10,
+            DistressAidKind::Water => 8,
+            DistressAidKind::Repair => 16,
+            DistressAidKind::Recreation => 9,
+            DistressAidKind::Sleep => 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DistressCall {
+    pub id: u32,
+    pub vessel_name: String,
+    pub survivors: u8,
+    pub needs: Vec<DistressAidKind>,
+    pub expires_in: f32,
+}
+
+impl DistressCall {
+    pub fn aid_summary(&self) -> String {
+        self.needs
+            .iter()
+            .map(|n| n.short_name())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    pub fn estimated_payout(&self) -> u16 {
+        self.needs.iter().map(|n| n.payout()).sum()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveDistressMission {
+    pub shuttle_id: u32,
+    pub pad_id: u32,
+    pub vessel_name: String,
+    pub needs: Vec<DistressAidKind>,
+    pub fulfilled: Vec<DistressAidKind>,
+    pub time_left: f32,
+    pub repair_progress: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraderOffer {
+    pub shuttle_id: u32,
+    pub pad_id: u32,
+    pub name: String,
+    pub base_price_mult: f32,
+    pub time_left: f32,
+    pub stock: [u8; 12],
+    pub sell_cart: [u8; 12],
+    pub buy_cart: [u8; 12],
+    pub patents: Vec<PatentKind>,
+    pub selected_patents: Vec<PatentKind>,
+}
+
+impl TraderOffer {
+    pub fn price_tier_label(&self) -> &'static str {
+        if self.base_price_mult <= 0.85 {
+            "Bargain Deals"
+        } else if self.base_price_mult >= 1.20 {
+            "Expensive"
+        } else {
+            "Fair Prices"
+        }
+    }
+
+    pub fn effective_price_mult(&self, world: &World) -> f32 {
+        let rep_bonus = if world.config.reputation_enabled {
+            // Reputation 0 -> +12% markup, Reputation 100 -> -15% discount
+            1.12 - (world.reputation.clamp(0.0, 100.0) / 100.0) * 0.27
+        } else {
+            1.0
+        };
+        (self.base_price_mult * rep_bonus).clamp(0.55, 1.85)
+    }
+
+    pub fn buy_price(&self, kind: ResourceKind, mult: f32) -> u16 {
+        ((kind.base_value() as f32 * mult).round() as u16).max(1)
+    }
+
+    pub fn sell_price(&self, kind: ResourceKind, mult: f32) -> u16 {
+        // Inverse mild scaling so cheap traders don't pay infinite prices
+        let sell_mult = (0.72 / mult.sqrt()).clamp(0.45, 0.92);
+        ((kind.base_value() as f32 * sell_mult).round() as u16).max(1)
+    }
+
+    pub fn patent_price(&self, pat: PatentKind, mult: f32) -> u16 {
+        ((pat.base_price() as f32 * mult).round() as u16).max(10)
+    }
+
+    /// Positive = colony gains GalCreds; Negative = colony pays GalCreds.
+    pub fn net_credit_delta(&self, mult: f32) -> i32 {
+        let mut delta = 0i32;
+        for (idx, &kind) in ResourceKind::TRADEABLE.iter().enumerate() {
+            delta += (self.sell_cart[idx] as i32) * (self.sell_price(kind, mult) as i32);
+            delta -= (self.buy_cart[idx] as i32) * (self.buy_price(kind, mult) as i32);
+        }
+        for &pat in &self.selected_patents {
+            delta -= self.patent_price(pat, mult) as i32;
+        }
+        delta
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AgentTask {
     Idle,
@@ -1519,12 +2084,15 @@ pub enum AgentTask {
     BuildBuilding { building_id: u32 },
     BuildComponent { comp_id: u32 },
     RepairBuilding { building_id: u32, spares_item: Option<u32> },
+    RepairDistressShip { pad_id: u32, spares_item: Option<u32> },
     MineOre { building_id: u32 },
     OperateComponent { comp_id: u32 },
     ManConsole { comp_id: u32, timer: f32 },
     EquipGun { item_id: u32 },
     FightIntruder { target_id: u32 },
     IntruderRampage,
+    TouristSightsee { target: Option<Pos>, timer: f32 },
+    DepartToPad { pad_id: u32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1541,6 +2109,12 @@ pub struct Agent {
     pub disguised: bool,
     pub armed: bool,
     pub attack_cooldown: f32,
+    pub is_tourist: bool,
+    pub is_distress_guest: bool,
+    pub home_pad_id: Option<u32>,
+    pub stay_timer: f32,
+    pub infected: bool,
+    pub infection_timer: f32,
     pub health: f32,
     pub oxygen: f32,
     pub nutrition: f32,
@@ -1667,7 +2241,6 @@ impl EnvironmentState {
         if !cfg.day_night_enabled {
             return 1.0;
         }
-        // day_time 0.0 = dawn, 0.25 = noon, 0.50 = dusk, 0.75 = midnight
         let s = (self.day_time * TAU).sin();
         ((s + 0.18) / 1.18).clamp(0.0, 1.0)
     }
@@ -1682,9 +2255,7 @@ impl EnvironmentState {
         } = self.storm_phase
         {
             let reduction = match kind {
-                // Dust storms reduce solar by 50% to 70% depending on storm severity
                 StormKind::Dust => 0.50 + 0.20 * intensity.clamp(0.0, 1.0),
-                // Electric storms also cast dense storm clouds (40% to 60% reduction)
                 StormKind::Electric => 0.40 + 0.20 * intensity.clamp(0.0, 1.0),
             };
             factor *= 1.0 - reduction;
@@ -1729,13 +2300,22 @@ impl EnvironmentState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShuttleKind {
+    Colonist,
+    Tourist,
+    Trader,
+    DistressAid,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VisitorShuttle {
     pub id: u32,
     pub pad_id: u32,
+    pub kind: ShuttleKind,
+    pub large: bool,
     pub stay_timer: f32,
     pub is_hostile: bool,
-    pub revealed_hostile: bool,
     pub passengers_left: u8,
     pub spawn_timer: f32,
 }
@@ -1786,12 +2366,171 @@ pub struct ColonyStats {
     pub colonist_count: usize,
     pub bot_count: usize,
     pub hostile_count: usize,
-    pub resource_counts: [usize; 12],
+    pub infected_count: usize,
+    pub guest_count: usize,
+    pub resource_counts: [usize; 13],
     pub security_manned: bool,
     pub telescope_manned: bool,
     pub radio_manned: bool,
     pub telescope_count: usize,
     pub laser_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsSeries {
+    PowerNet,
+    PowerStored,
+    WaterNet,
+    OxygenCap,
+    Colonists,
+    Reputation,
+    Resource(ResourceKind),
+}
+
+impl StatsSeries {
+    pub const ALL: [StatsSeries; 19] = [
+        StatsSeries::PowerNet,
+        StatsSeries::PowerStored,
+        StatsSeries::WaterNet,
+        StatsSeries::OxygenCap,
+        StatsSeries::Colonists,
+        StatsSeries::Reputation,
+        StatsSeries::Resource(ResourceKind::Credit),
+        StatsSeries::Resource(ResourceKind::Metal),
+        StatsSeries::Resource(ResourceKind::Bioplastic),
+        StatsSeries::Resource(ResourceKind::Ore),
+        StatsSeries::Resource(ResourceKind::Starch),
+        StatsSeries::Resource(ResourceKind::Vegetables),
+        StatsSeries::Resource(ResourceKind::LabMeat),
+        StatsSeries::Resource(ResourceKind::Meal),
+        StatsSeries::Resource(ResourceKind::MedicinalPlant),
+        StatsSeries::Resource(ResourceKind::MedicalSupplies),
+        StatsSeries::Resource(ResourceKind::Spares),
+        StatsSeries::Resource(ResourceKind::Semiconductors),
+        StatsSeries::Resource(ResourceKind::Gun),
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StatsSeries::PowerNet => "Net Power (Gen - Use)",
+            StatsSeries::PowerStored => "Stored Battery Energy",
+            StatsSeries::WaterNet => "Net Water (Gen - Use)",
+            StatsSeries::OxygenCap => "Oxygen Capacity",
+            StatsSeries::Colonists => "Human Colonists",
+            StatsSeries::Reputation => "Colony Reputation",
+            StatsSeries::Resource(k) => k.name(),
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            StatsSeries::PowerNet => "⚡ Power Net",
+            StatsSeries::PowerStored => "■ Battery",
+            StatsSeries::WaterNet => "≈ Water Net",
+            StatsSeries::OxygenCap => "Θ O2 Cap",
+            StatsSeries::Colonists => "☺ Colonists",
+            StatsSeries::Reputation => "★ Reput.",
+            StatsSeries::Resource(k) => k.short_name(),
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            StatsSeries::PowerNet => pal::GOOD,
+            StatsSeries::PowerStored => pal::WARN,
+            StatsSeries::WaterNet => Color::rgb(82, 204, 250),
+            StatsSeries::OxygenCap => Color::rgb(112, 232, 246),
+            StatsSeries::Colonists => pal::UI_TEXT,
+            StatsSeries::Reputation => Color::rgb(248, 212, 82),
+            StatsSeries::Resource(k) => k.color(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistorySample {
+    pub time_secs: f32,
+    pub power_net: f32,
+    pub power_stored: f32,
+    pub water_net: f32,
+    pub oxygen_cap: f32,
+    pub colonists: u16,
+    pub reputation: f32,
+    pub resources: [u16; 13],
+}
+
+impl HistorySample {
+    pub fn value_for(&self, ser: StatsSeries) -> f32 {
+        match ser {
+            StatsSeries::PowerNet => self.power_net,
+            StatsSeries::PowerStored => self.power_stored,
+            StatsSeries::WaterNet => self.water_net,
+            StatsSeries::OxygenCap => self.oxygen_cap,
+            StatsSeries::Colonists => self.colonists as f32,
+            StatsSeries::Reputation => self.reputation,
+            StatsSeries::Resource(k) => self.resources[k.idx()] as f32,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StatsViewState {
+    pub series: StatsSeries,
+    pub window_idx: usize,
+    pub y_zoom_idx: usize,
+}
+
+impl Default for StatsViewState {
+    fn default() -> Self {
+        Self {
+            series: StatsSeries::PowerNet,
+            window_idx: 2,
+            y_zoom_idx: 0,
+        }
+    }
+}
+
+impl StatsViewState {
+    const WINDOWS: [(usize, &'static str); 5] = [
+        (30, "2m"),
+        (75, "5m"),
+        (150, "10m"),
+        (450, "30m"),
+        (1800, "All"),
+    ];
+    const Y_SCALES: [(f32, &'static str); 5] = [
+        (0.0, "Auto"),
+        (0.5, "2x In"),
+        (0.75, "1.3x"),
+        (1.5, "1.5x Out"),
+        (2.5, "2.5x Out"),
+    ];
+
+    pub fn step_time_window(&mut self, delta: i32) {
+        let len = Self::WINDOWS.len() as i32;
+        self.window_idx = (self.window_idx as i32 + delta).clamp(0, len - 1) as usize;
+    }
+
+    pub fn step_y_scale(&mut self, delta: i32) {
+        let len = Self::Y_SCALES.len() as i32;
+        self.y_zoom_idx = (self.y_zoom_idx as i32 + delta).clamp(0, len - 1) as usize;
+    }
+
+    pub fn window_samples(&self) -> usize {
+        Self::WINDOWS[self.window_idx].0
+    }
+
+    pub fn window_label(&self) -> &'static str {
+        Self::WINDOWS[self.window_idx].1
+    }
+
+    pub fn y_scale_multiplier(&self) -> f32 {
+        Self::Y_SCALES[self.y_zoom_idx].0
+    }
+
+    pub fn y_scale_label(&self) -> &'static str {
+        Self::Y_SCALES[self.y_zoom_idx].1
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1804,7 +2543,7 @@ pub struct LogEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
-    PlaceBuilding(BuildingKind),
+    PlaceBuilding(BuildingKind, BuildingTier),
     PlaceComponent(ComponentKind),
     Demolish,
 }
@@ -1822,7 +2561,33 @@ pub enum UiModal {
     None,
     NewGameConfig,
     Recruitment,
+    Statistics,
+    Trade,
+    Distress,
     QuitConfirm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigTab {
+    ModeAndCrew,
+    CargoAndBots,
+    EnvironmentAndRisks,
+}
+
+impl ConfigTab {
+    pub const ALL: [ConfigTab; 3] = [
+        ConfigTab::ModeAndCrew,
+        ConfigTab::CargoAndBots,
+        ConfigTab::EnvironmentAndRisks,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ConfigTab::ModeAndCrew => "1. Mode, Ironman & Crew",
+            ConfigTab::CargoAndBots => "2. Ship Cargo & Exact Bots",
+            ConfigTab::EnvironmentAndRisks => "3. Planet, Weather & Hazards",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1845,34 +2610,58 @@ impl Rect {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigEdit {
+    ToggleGameMode,
+    ToggleIronman,
     ToggleStartMode,
     StepMapSize(i32),
     AdjustCrew(i8),
-    AdjustStarterBots(i8),
-    AdjustRolePct(usize, i8),
+    AdjustRolePm(usize, i16),
+    AdjustBotRole(usize, i8),
     AdjustRes(usize, i8),
-    StepVisitorRate(i32),
-    StepIntruderRisk(i32),
-    StepDanger(i32),
     ToggleDayNight,
     ToggleStorms,
-    AdjustSolar(i8),
-    AdjustWind(i8),
-    StepWindVar(i32),
-    StepEclipse(i32),
+    ToggleReputation,
+    ToggleDynamicRaiders,
+    AdjustSolarPm(i16),
+    AdjustWindPm(i16),
+    AdjustWindVarPm(i16),
+    AdjustEclipsePm(i16),
+    AdjustStormPm(i16),
+    AdjustElectricSharePm(i16),
+    AdjustMeteorPm(i16),
+    AdjustVisitorPm(i16),
+    AdjustTraderPm(i16),
+    AdjustIntruderPm(i16),
+    AdjustPlaguePm(i16),
+    AdjustRaiderScalePm(i16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
     TogglePause,
+    ToggleMute,
     SetSpeed(u8),
     SaveGame,
     LoadGame,
     OpenConfigMenu,
+    SelectConfigTab(ConfigTab),
     CloseModal,
     ConfirmSaveAndQuit,
     ConfirmQuitNoSave,
     ToggleRecruitPanel,
+    ToggleStatsPanel,
+    OpenTradeModal,
+    OpenDistressModal,
+    AcceptDistress,
+    RejectDistress,
+    TradeAdjustBuy(usize, i8),
+    TradeAdjustSell(usize, i8),
+    TradeTogglePatent(PatentKind),
+    TradeClearCart,
+    TradeExecute,
+    StatsSelectSeries(StatsSeries),
+    StatsStepTimeZoom(i32),
+    StatsStepYZoom(i32),
     StartConfiguredGame,
     ApplyPlanetPreset(PlanetPreset),
     ConfigAction(ConfigEdit),
@@ -1881,6 +2670,7 @@ pub enum UiAction {
     AdjustRoleWeight(usize, i8),
     AdjustBotAirlockRange(i8),
     SelectCategory(BuildCategory),
+    SelectBuildTier(BuildingTier),
     SelectBuildTool(BuildingKind),
     SelectComponentTool(ComponentKind),
     SelectDemolish,
@@ -1958,8 +2748,17 @@ pub struct World {
     pub agents: Vec<Agent>,
     pub shuttles: Vec<VisitorShuttle>,
     pub meteors: Vec<IncomingMeteor>,
+    pub unlocked_patents: Vec<PatentKind>,
+    pub active_trader: Option<TraderOffer>,
+    pub pending_distress: Option<DistressCall>,
+    pub active_distress: Option<ActiveDistressMission>,
+    pub reputation: f32,
+    pub history: Vec<HistorySample>,
+    pub history_timer: f32,
     #[serde(skip)]
     pub effects: Vec<VisualEffect>,
+    #[serde(skip)]
+    pub pending_sfx: Vec<Sfx>,
     #[serde(skip)]
     pub links: Vec<(u32, u32)>,
     pub env: EnvironmentState,
@@ -1972,6 +2771,8 @@ pub struct World {
     pub rng_state: u64,
     pub bot_counter: u32,
     pub visitor_timer: f32,
+    pub trader_timer: f32,
+    pub distress_timer: f32,
     #[serde(skip)]
     pub grid_dirty: bool,
     #[serde(skip)]
@@ -1983,6 +2784,12 @@ impl World {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub fn play_sfx(&mut self, sfx: Sfx) {
+        if self.pending_sfx.len() < 24 {
+            self.pending_sfx.push(sfx);
+        }
     }
 
     pub fn next_rand(&mut self) -> u64 {
@@ -2068,6 +2875,85 @@ impl World {
         &mut self.chunks.get_mut(&(cx, cy)).unwrap().tiles[Chunk::idx(lx, ly)]
     }
 
+    pub fn is_tier_unlocked(&self, kind: BuildingKind, tier: BuildingTier) -> bool {
+        match kind.required_patent(tier) {
+            None => true,
+            Some(pat) => self.unlocked_patents.contains(&pat),
+        }
+    }
+
+    /// Requires at least 1 built, powered Airlock physically connected to an interior dome/corridor.
+    pub fn has_active_airlock(&self) -> bool {
+        self.buildings.iter().any(|b| {
+            if b.kind != BuildingKind::Airlock || !b.is_operational() {
+                return false;
+            }
+            b.origin
+                .neighbors4()
+                .iter()
+                .any(|&n| self.in_bounds(n) && self.tile_at(n).is_interior)
+        })
+    }
+
+    pub fn available_resource_count(&self, kind: ResourceKind) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.kind == kind && i.carried_by.is_none() && i.reserved_by.is_none())
+            .count()
+    }
+
+    pub fn distress_aid_available(&self, aid: DistressAidKind) -> bool {
+        match aid {
+            DistressAidKind::Medical => {
+                self.components.iter().any(|c| {
+                    c.built
+                        && c.kind == ComponentKind::MedicalBed
+                        && self
+                            .building(c.building_id)
+                            .map(|b| b.is_operational())
+                            .unwrap_or(false)
+                }) && self.stats.resource_counts[ResourceKind::MedicalSupplies.idx()] > 0
+            }
+            DistressAidKind::Food => self.stats.resource_counts[ResourceKind::Meal.idx()] > 0,
+            DistressAidKind::Water => self.components.iter().any(|c| {
+                c.built
+                    && c.kind == ComponentKind::WaterFountain
+                    && self
+                        .building(c.building_id)
+                        .map(|b| b.is_operational())
+                        .unwrap_or(false)
+            }),
+            DistressAidKind::Repair => self.stats.resource_counts[ResourceKind::Spares.idx()] > 0,
+            DistressAidKind::Recreation => self.components.iter().any(|c| {
+                c.built
+                    && c.kind.is_relax_station()
+                    && self
+                        .building(c.building_id)
+                        .map(|b| b.is_operational())
+                        .unwrap_or(false)
+            }),
+            DistressAidKind::Sleep => self.components.iter().any(|c| {
+                c.built
+                    && c.kind == ComponentKind::Bunk
+                    && self
+                        .building(c.building_id)
+                        .map(|b| b.pressurized)
+                        .unwrap_or(false)
+            }),
+        }
+    }
+
+    /// Computes a wealth/prosperity index used to scale Endgame Raider Band sizes.
+    pub fn colony_wealth_score(&self) -> f32 {
+        let bld_score = self.buildings.iter().filter(|b| b.built).count() as f32 * 2.5;
+        let pop_score = (self.stats.colonist_count + self.stats.bot_count) as f32 * 4.0;
+        let res_score: f32 = ResourceKind::ALL
+            .iter()
+            .map(|&k| self.stats.resource_counts[k.idx()] as f32 * (k.base_value() as f32) * 0.12)
+            .sum();
+        bld_score + pop_score + res_score + (self.unlocked_patents.len() as f32 * 18.0)
+    }
+
     pub fn disaster_imminent(&self) -> bool {
         !matches!(self.env.storm_phase, StormPhase::Clear)
             || self.meteors.iter().any(|m| m.detected)
@@ -2119,7 +3005,6 @@ impl World {
 
 /// Deterministic procedural terrain generator supporting both bounded and unlimited chunked worlds.
 pub fn deterministic_terrain(seed: u64, map_size: MapSizePreset, p: Pos) -> Terrain {
-    // Border basalt ring on finite maps
     if let Some((hw, hh)) = map_size.half_bounds() {
         let on_edge = p.x <= -hw || p.x >= hw - 1 || p.y <= -hh || p.y >= hh - 1;
         let near_edge = p.x <= -hw + 2 || p.x >= hw - 3 || p.y <= -hh + 2 || p.y >= hh - 3;
@@ -2131,28 +3016,24 @@ pub fn deterministic_terrain(seed: u64, map_size: MapSizePreset, p: Pos) -> Terr
         }
     }
 
-    // Guaranteed accessible 3x3 Ore Veins near the landing zone
     for &(ox, oy) in &[(11, 0), (-16, -6), (5, -14), (-9, 13)] {
         if p.x >= ox && p.x < ox + 3 && p.y >= oy && p.y < oy + 3 {
             return Terrain::OreVein;
         }
     }
 
-    // Clear, buildable landing basin around (0, 0)
     let dist_sq = p.x * p.x + p.y * p.y;
     if dist_sq <= 144 {
         let r = hash_coords(seed, p.x, p.y) % 100;
         return if r < 18 { Terrain::Rough } else { Terrain::Flat };
     }
 
-    // Per-chunk deterministic Ore Veins and Basalt Ridges (scales infinitely in all directions)
     let cx = p.x.div_euclid(CHUNK_SIZE);
     let cy = p.y.div_euclid(CHUNK_SIZE);
     let lx = p.x.rem_euclid(CHUNK_SIZE);
     let ly = p.y.rem_euclid(CHUNK_SIZE);
     let ch = hash_coords(seed ^ 0xA5A5_1234, cx, cy);
 
-    // ~24% of chunks outside landing basin contain a 3x3 surface Ore Vein
     if (ch % 100) < 24 {
         let vx = ((ch >> 8) % 11) as i32 + 2;
         let vy = ((ch >> 16) % 11) as i32 + 2;
@@ -2161,7 +3042,6 @@ pub fn deterministic_terrain(seed: u64, map_size: MapSizePreset, p: Pos) -> Terr
         }
     }
 
-    // ~38% of chunks outside landing basin contain a rocky basalt ridge cluster
     if ((ch >> 24) % 100) < 38 {
         let mx = ((ch >> 32) % 10) as i32 + 3;
         let my = ((ch >> 40) % 10) as i32 + 3;

@@ -19,7 +19,7 @@ fn main() {
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="0.2.0.0"
+    version="0.3.0.0"
     processorArchitecture="amd64"
     name="asciiBase.ColonySurvival"
     type="win32"/>
@@ -46,8 +46,8 @@ fn main() {
     let rc = r#"1 24 "asciiBase.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -60,12 +60,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "asciiBase Project"
             VALUE "FileDescription", "asciiBase - 2D Unicode Sci-Fi Colony Survival Game"
-            VALUE "FileVersion", "0.2.0.0"
+            VALUE "FileVersion", "0.3.0.0"
             VALUE "InternalName", "asciiBase"
             VALUE "LegalCopyright", "Copyright (c) asciiBase Project"
             VALUE "OriginalFilename", "asciiBase.exe"
             VALUE "ProductName", "asciiBase"
-            VALUE "ProductVersion", "0.2.0.0"
+            VALUE "ProductVersion", "0.3.0.0"
         END
     END
     BLOCK "VarFileInfo"
