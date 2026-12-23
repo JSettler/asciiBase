@@ -1,11 +1,11 @@
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
 const SAMPLE_RATE: u32 = 22_050;
-const CHUNK_SAMPLES: usize = 512; // ~23.2 ms per mixed chunk
+const CHUNK_SAMPLES: usize = 256; // ~11.6 ms per mixed chunk for low-latency audio
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sfx {
@@ -27,10 +27,12 @@ pub enum Sfx {
     DistressCall = 15,
     PlagueAlert = 16,
     PauseToggle = 17,
+    MedRescue = 18,
+    GameOver = 19,
 }
 
 impl Sfx {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 20;
 }
 
 enum AudioCmd {
@@ -38,36 +40,44 @@ enum AudioCmd {
     Shutdown,
 }
 
+struct SharedAudioParams {
+    muted: AtomicBool,
+    volume_pct: AtomicU16,
+}
+
 pub struct SoundEngine {
     tx: Option<Sender<AudioCmd>>,
-    muted: Arc<AtomicBool>,
+    params: Arc<SharedAudioParams>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl SoundEngine {
-    /// Synthesizes all 18 sound effects mathematically at GUI startup and launches
+    /// Synthesizes all 20 sound effects mathematically at GUI startup and launches
     /// a low-latency polyphonic software mixer thread.
-    pub fn new() -> Self {
+    pub fn new(volume_pct: u8, muted: bool) -> Self {
         let bank = Arc::new(synthesize_all_sfx());
-        let muted = Arc::new(AtomicBool::new(false));
+        let params = Arc::new(SharedAudioParams {
+            muted: AtomicBool::new(muted),
+            volume_pct: AtomicU16::new(volume_pct as u16),
+        });
         let (tx, rx) = mpsc::channel::<AudioCmd>();
-
-        let muted_bg = Arc::clone(&muted);
+        let params_bg = Arc::clone(&params);
         let bank_bg = Arc::clone(&bank);
         let handle = thread::Builder::new()
             .name("asciiBase-audio".to_string())
-            .spawn(move || audio_thread_main(rx, bank_bg, muted_bg))
+            .spawn(move || audio_thread_main(rx, bank_bg, params_bg))
             .ok();
-
         Self {
             tx: Some(tx),
-            muted,
+            params,
             handle,
         }
     }
 
     pub fn play(&self, sfx: Sfx) {
-        if self.muted.load(Ordering::Relaxed) {
+        if self.params.muted.load(Ordering::Relaxed)
+            || self.params.volume_pct.load(Ordering::Relaxed) == 0
+        {
             return;
         }
         if let Some(tx) = &self.tx {
@@ -75,14 +85,14 @@ impl SoundEngine {
         }
     }
 
-    pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Relaxed)
+    pub fn set_volume(&self, volume_pct: u8) {
+        self.params
+            .volume_pct
+            .store(volume_pct.min(150) as u16, Ordering::Relaxed);
     }
 
-    pub fn toggle_mute(&self) -> bool {
-        let next = !self.muted.load(Ordering::Relaxed);
-        self.muted.store(next, Ordering::Relaxed);
-        next
+    pub fn set_muted(&self, muted: bool) {
+        self.params.muted.store(muted, Ordering::Relaxed);
     }
 }
 
@@ -105,17 +115,17 @@ struct ActiveVoice {
 fn mix_chunk(
     voices: &mut Vec<ActiveVoice>,
     bank: &[Vec<i16>],
-    muted: bool,
+    params: &SharedAudioParams,
     out: &mut [i16; CHUNK_SAMPLES],
-) {
-    if muted || voices.is_empty() {
-        out.fill(0);
+) -> bool {
+    let muted = params.muted.load(Ordering::Relaxed);
+    let vol_pct = params.volume_pct.load(Ordering::Relaxed);
+    if muted || vol_pct == 0 || voices.is_empty() {
         if muted {
             voices.clear();
         }
-        return;
+        return false;
     }
-
     let mut accum = [0i32; CHUNK_SAMPLES];
     for v in voices.iter_mut() {
         let samples = &bank[v.sfx];
@@ -127,9 +137,9 @@ fn mix_chunk(
         v.cursor += n;
     }
     voices.retain(|v| v.cursor < bank[v.sfx].len());
-
+    let vol = vol_pct as i32;
     for i in 0..CHUNK_SAMPLES {
-        let s = accum[i];
+        let s = (accum[i] * vol) / 100;
         out[i] = if s > 30_000 {
             30_000 + ((s - 30_000) / 4).min(2_767)
         } else if s < -30_000 {
@@ -138,6 +148,7 @@ fn mix_chunk(
             s
         } as i16;
     }
+    true
 }
 
 fn drain_commands(rx: &Receiver<AudioCmd>, voices: &mut Vec<ActiveVoice>) -> bool {
@@ -158,17 +169,169 @@ fn drain_commands(rx: &Receiver<AudioCmd>, voices: &mut Vec<ActiveVoice>) -> boo
 }
 
 #[cfg(target_os = "linux")]
-fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Arc<AtomicBool>) {
+fn try_run_pulse_simple(
+    rx: &Receiver<AudioCmd>,
+    bank: &[Vec<i16>],
+    params: &SharedAudioParams,
+) -> bool {
+    use std::ffi::{c_char, c_void};
+    use std::mem::transmute;
+    use std::ptr::null;
+
+    const RTLD_LAZY: i32 = 1;
+    const PA_SAMPLE_S16LE: i32 = 3;
+    const PA_STREAM_PLAYBACK: i32 = 1;
+
+    #[repr(C)]
+    struct PaSampleSpec {
+        format: i32,
+        rate: u32,
+        channels: u8,
+    }
+
+    #[repr(C)]
+    struct PaBufferAttr {
+        maxlength: u32,
+        tlength: u32,
+        prebuf: u32,
+        minreq: u32,
+        fragsize: u32,
+    }
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> i32;
+    }
+
+    type PaSimpleNewFn = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        i32,
+        *const c_char,
+        *const c_char,
+        *const PaSampleSpec,
+        *const c_void,
+        *const PaBufferAttr,
+        *mut i32,
+    ) -> *mut c_void;
+    type PaSimpleWriteFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut i32) -> i32;
+    type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
+
+    let lib = unsafe { dlopen(b"libpulse-simple.so.0\0".as_ptr() as *const c_char, RTLD_LAZY) };
+    if lib.is_null() {
+        return false;
+    }
+
+    let sym_new = unsafe { dlsym(lib, b"pa_simple_new\0".as_ptr() as *const c_char) };
+    let sym_write = unsafe { dlsym(lib, b"pa_simple_write\0".as_ptr() as *const c_char) };
+    let sym_free = unsafe { dlsym(lib, b"pa_simple_free\0".as_ptr() as *const c_char) };
+    if sym_new.is_null() || sym_write.is_null() || sym_free.is_null() {
+        unsafe {
+            dlclose(lib);
+        }
+        return false;
+    }
+
+    let pa_new: PaSimpleNewFn = unsafe { transmute(sym_new) };
+    let pa_write: PaSimpleWriteFn = unsafe { transmute(sym_write) };
+    let pa_free: PaSimpleFreeFn = unsafe { transmute(sym_free) };
+
+    let ss = PaSampleSpec {
+        format: PA_SAMPLE_S16LE,
+        rate: SAMPLE_RATE,
+        channels: 1,
+    };
+    // ~23ms target latency, 46ms hard ceiling -> zero pipe queuing, zero clock drift
+    let attr = PaBufferAttr {
+        maxlength: (CHUNK_SAMPLES * 2 * 4) as u32,
+        tlength: (CHUNK_SAMPLES * 2 * 2) as u32,
+        prebuf: (CHUNK_SAMPLES * 2) as u32,
+        minreq: (CHUNK_SAMPLES) as u32,
+        fragsize: u32::MAX,
+    };
+
+    let mut err: i32 = 0;
+    let stream = unsafe {
+        pa_new(
+            null(),
+            b"asciiBase\0".as_ptr() as *const c_char,
+            PA_STREAM_PLAYBACK,
+            null(),
+            b"SFX\0".as_ptr() as *const c_char,
+            &ss,
+            null(),
+            &attr,
+            &mut err,
+        )
+    };
+    if stream.is_null() {
+        unsafe {
+            dlclose(lib);
+        }
+        return false;
+    }
+
+    let mut voices: Vec<ActiveVoice> = Vec::with_capacity(16);
+    let mut pcm = [0i16; CHUNK_SAMPLES];
+    let mut raw = [0u8; CHUNK_SAMPLES * 2];
+    let silence = [0u8; CHUNK_SAMPLES * 2];
+
+    loop {
+        if drain_commands(rx, &mut voices) {
+            break;
+        }
+        let buf_ptr = if mix_chunk(&mut voices, bank, params, &mut pcm) {
+            for (i, &s) in pcm.iter().enumerate() {
+                let b = s.to_le_bytes();
+                raw[i * 2] = b[0];
+                raw[i * 2 + 1] = b[1];
+            }
+            raw.as_ptr() as *const c_void
+        } else {
+            silence.as_ptr() as *const c_void
+        };
+
+        // pa_simple_write blocks directly on the audio server clock (zero drift, zero lag)
+        let rc = unsafe { pa_write(stream, buf_ptr, CHUNK_SAMPLES * 2, &mut err) };
+        if rc < 0 {
+            break;
+        }
+    }
+
+    unsafe {
+        pa_free(stream);
+        dlclose(lib);
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn audio_thread_main(
+    rx: Receiver<AudioCmd>,
+    bank: Arc<Vec<Vec<i16>>>,
+    params: Arc<SharedAudioParams>,
+) {
+    // Primary path: direct libpulse-simple (PulseAudio / PipeWire-Pulse) with zero pipe buffering
+    if try_run_pulse_simple(&rx, &bank, &params) {
+        return;
+    }
+
+    // Fallback path if libpulse-simple.so.0 is unavailable: paplay / aplay subprocess
     use std::io::Write;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     let mut child: Option<Child> = Command::new("paplay")
+        .env("PULSE_LATENCY_MSEC", "20")
         .args([
             "--raw",
             "--rate=22050",
             "--channels=1",
             "--format=s16le",
+            "--latency-msec=20",
+            "--process-time-msec=10",
             "--client-name=asciiBase",
         ])
         .stdin(Stdio::piped())
@@ -177,7 +340,19 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
         .spawn()
         .or_else(|_| {
             Command::new("aplay")
-                .args(["-q", "-f", "S16_LE", "-r", "22050", "-c", "1", "-t", "raw"])
+                .args([
+                    "-q",
+                    "-f",
+                    "S16_LE",
+                    "-r",
+                    "22050",
+                    "-c",
+                    "1",
+                    "-t",
+                    "raw",
+                    "--buffer-time=30000",
+                    "--period-time=10000",
+                ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -198,7 +373,7 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
     let mut voices: Vec<ActiveVoice> = Vec::with_capacity(16);
     let mut pcm = [0i16; CHUNK_SAMPLES];
     let mut raw = [0u8; CHUNK_SAMPLES * 2];
-
+    let silence = [0u8; CHUNK_SAMPLES * 2];
     let chunk_dur =
         Duration::from_micros(((CHUNK_SAMPLES as u64) * 1_000_000) / SAMPLE_RATE as u64);
     let mut next_tick = Instant::now();
@@ -207,38 +382,42 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
         if drain_commands(&rx, &mut voices) {
             break;
         }
-
-        mix_chunk(&mut voices, &bank, muted.load(Ordering::Relaxed), &mut pcm);
-        for (i, &s) in pcm.iter().enumerate() {
-            let b = s.to_le_bytes();
-            raw[i * 2] = b[0];
-            raw[i * 2 + 1] = b[1];
-        }
-
+        let slice = if mix_chunk(&mut voices, &bank, &params, &mut pcm) {
+            for (i, &s) in pcm.iter().enumerate() {
+                let b = s.to_le_bytes();
+                raw[i * 2] = b[0];
+                raw[i * 2 + 1] = b[1];
+            }
+            &raw[..]
+        } else {
+            &silence[..]
+        };
         if let Some(ref mut pipe) = stdin {
-            if pipe.write_all(&raw).is_err() {
+            if pipe.write_all(slice).is_err() || pipe.flush().is_err() {
                 break;
             }
         } else {
             break;
         }
-
         next_tick += chunk_dur;
         let now = Instant::now();
         if next_tick > now {
             thread::sleep(next_tick - now);
-        } else if now.duration_since(next_tick) > Duration::from_millis(120) {
+        } else if now.duration_since(next_tick) > Duration::from_millis(30) {
             next_tick = now;
         }
     }
-
     drop(stdin);
     let _ = proc_child.kill();
     let _ = proc_child.wait();
 }
 
 #[cfg(target_os = "windows")]
-fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Arc<AtomicBool>) {
+fn audio_thread_main(
+    rx: Receiver<AudioCmd>,
+    bank: Arc<Vec<Vec<i16>>>,
+    params: Arc<SharedAudioParams>,
+) {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::null_mut;
@@ -258,7 +437,6 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
         w_bits_per_sample: u16,
         cb_size: u16,
     }
-
     #[repr(C)]
     struct WaveHdr {
         lp_data: *mut u8,
@@ -270,7 +448,6 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
         lp_next: *mut WaveHdr,
         reserved: usize,
     }
-
     #[link(name = "winmm")]
     extern "system" {
         fn waveOutOpen(
@@ -297,7 +474,6 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
         w_bits_per_sample: 16,
         cb_size: 0,
     };
-
     let mut hwo: *mut c_void = null_mut();
     let open_res = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, 0) };
     if open_res != 0 || hwo.is_null() {
@@ -328,7 +504,6 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
             })
         })
         .collect();
-
     let hdr_sz = size_of::<WaveHdr>() as u32;
     for h in &mut hdrs {
         unsafe {
@@ -339,12 +514,10 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
 
     let mut voices: Vec<ActiveVoice> = Vec::with_capacity(16);
     let mut pcm = [0i16; CHUNK_SAMPLES];
-
     'outer: loop {
         if drain_commands(&rx, &mut voices) {
             break 'outer;
         }
-
         let mut submitted = false;
         for idx in 0..NUM_BUFS {
             let done = unsafe { (hdrs[idx].dw_flags & WHDR_DONE) != 0 };
@@ -352,12 +525,15 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
                 if drain_commands(&rx, &mut voices) {
                     break 'outer;
                 }
-                mix_chunk(&mut voices, &bank, muted.load(Ordering::Relaxed), &mut pcm);
                 let dst = &mut *bufs[idx];
-                for (i, &s) in pcm.iter().enumerate() {
-                    let b = s.to_le_bytes();
-                    dst[i * 2] = b[0];
-                    dst[i * 2 + 1] = b[1];
+                if mix_chunk(&mut voices, &bank, &params, &mut pcm) {
+                    for (i, &s) in pcm.iter().enumerate() {
+                        let b = s.to_le_bytes();
+                        dst[i * 2] = b[0];
+                        dst[i * 2 + 1] = b[1];
+                    }
+                } else {
+                    dst.fill(0);
                 }
                 unsafe {
                     waveOutWrite(hwo, &mut *hdrs[idx], hdr_sz);
@@ -366,10 +542,9 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
             }
         }
         if !submitted {
-            thread::sleep(Duration::from_millis(6));
+            thread::sleep(Duration::from_millis(4));
         }
     }
-
     unsafe {
         waveOutReset(hwo);
         for h in &mut hdrs {
@@ -380,7 +555,11 @@ fn audio_thread_main(rx: Receiver<AudioCmd>, bank: Arc<Vec<Vec<i16>>>, muted: Ar
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn audio_thread_main(rx: Receiver<AudioCmd>, _bank: Arc<Vec<Vec<i16>>>, _muted: Arc<AtomicBool>) {
+fn audio_thread_main(
+    rx: Receiver<AudioCmd>,
+    _bank: Arc<Vec<Vec<i16>>>,
+    _params: Arc<SharedAudioParams>,
+) {
     while let Ok(cmd) = rx.recv() {
         if matches!(cmd, AudioCmd::Shutdown) {
             break;
@@ -412,6 +591,8 @@ fn synthesize_all_sfx() -> Vec<Vec<i16>> {
     bank.push(synth_distress_call());
     bank.push(synth_plague_alert());
     bank.push(synth_pause_toggle());
+    bank.push(synth_med_rescue());
+    bank.push(synth_game_over());
     bank
 }
 
@@ -714,5 +895,35 @@ fn synth_pause_toggle() -> Vec<i16> {
         *s = (TAU * 520.0 * t).sin() * env;
     }
     to_pcm(&out, 0.26)
+}
+
+fn synth_med_rescue() -> Vec<i16> {
+    let dur = 0.44;
+    let n = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = vec![0.0f32; n];
+    for (i, s) in out.iter_mut().enumerate() {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let freq = if (t % 0.22) < 0.11 { 740.0 } else { 987.77 };
+        let env = (1.0 - t / dur).powf(0.4);
+        *s = (TAU * freq * t).sin() * env * 0.72;
+    }
+    to_pcm(&out, 0.30)
+}
+
+fn synth_game_over() -> Vec<i16> {
+    let notes = [392.0f32, 349.23, 311.13, 261.63];
+    let dur = 0.85;
+    let n = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = vec![0.0f32; n];
+    for (k, &freq) in notes.iter().enumerate() {
+        let start = (k as f32 * 0.18 * SAMPLE_RATE as f32) as usize;
+        for i in start..n {
+            let lt = (i - start) as f32 / SAMPLE_RATE as f32;
+            let env = (lt * 25.0).min(1.0) * (-lt * 4.5).exp();
+            out[i] +=
+                ((TAU * freq * lt).sin() * 0.7 + (TAU * freq * 0.5 * lt).sin() * 0.3) * env * 0.45;
+        }
+    }
+    to_pcm(&out, 0.42)
 }
 

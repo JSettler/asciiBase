@@ -1,7 +1,10 @@
-backup/
-savegames/
-target/
 .gitignore
+my_backup/
+my_savegames/
+my_textfiles/
+target/
+r6_partial_upgrade_(2 files missing_ai-rs_and_sim-rs)/
 Cargo.lock
-asciiBase_save*.*
+*.zip
+*.json
 
